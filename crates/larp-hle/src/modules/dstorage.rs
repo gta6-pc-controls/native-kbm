@@ -622,7 +622,7 @@ fn scheduler() -> Option<&'static Scheduler> {
             })
             .count();
         tracing::debug!(workers = started, "dstorage: workers");
-        #[cfg(feature = "diagnostics")]
+        #[cfg(feature = "probes")]
         larp_gpu::on_report(stats::report);
     });
     Some(scheduler)
@@ -641,7 +641,7 @@ pub fn use_cache(dir: std::path::PathBuf) {
 }
 
 /// Requests waiting for a worker and running, over every queue.
-#[cfg(feature = "diagnostics")]
+#[cfg(feature = "probes")]
 fn depth_now() -> (usize, usize) {
     let Some(scheduler) = scheduler() else {
         return (0, 0);
@@ -1314,7 +1314,11 @@ fn unpack(request: &Request, bc: u8, tables: Option<&Tables>, source: &[u8], out
         Some(tables) => stats::timed(Phase::Unpack, || bcpack::decode(bc, source, out, tables))
             .map(|()| out.len())
             .map_err(|e| fail(request, INVALID_DATA, &e.to_string())),
-        None => inflate(source, out).map_err(|hr| fail(request, hr, "zlib")),
+        None => {
+            let n = inflate(source, out).map_err(|hr| fail(request, hr, "zlib"))?;
+            crate::exitgame::patch_inflated(&mut out[..n]);
+            Ok(n)
+        }
     }
 }
 

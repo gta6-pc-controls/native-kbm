@@ -129,26 +129,64 @@ fn of(place: Place) -> Zone {
 pub(crate) struct Opened {
     zone: Option<Zone>,
     outer: Option<Zone>,
+    /// The command ranking's place (`crate::cmdrank`, `LARP_CMD_RANK=1`),
+    /// left after the zones (a field drops after `drop`).
+    _rank: crate::cmdrank::Place,
+}
+
+/// The command ranking's row of a place or stage (`crate::cmdrank`).
+fn ranked(place: Place) -> crate::cmdrank::Row {
+    use crate::cmdrank::Row;
+    match place {
+        Place::Lock => Row::SubmitLock,
+        Place::Plan => Row::SubmitPlan,
+        Place::Blocked => Row::SubmitBlocked,
+        Place::Sweep => Row::SubmitSweep,
+        Place::Begin => Row::SubmitBegin,
+        Place::AskOnce => Row::SubmitAskOnce,
+        Place::Steps => Row::SubmitSteps,
+        Place::Preludes => Row::SubmitPreludes,
+        Place::Flush => Row::SubmitFlush,
+        Place::Snapshots => Row::SubmitSnapshots,
+        Place::PiecesSend => Row::SubmitPiecesSend,
+        Place::TextureSend => Row::SubmitTextureSend,
+        Place::SmallSend => Row::SubmitSmallSend,
+        Place::CardBefore => Row::SubmitCardBefore,
+        Place::Execute => Row::SubmitExecute,
+        Place::After => Row::SubmitAfter,
+        Place::Sync => Row::SubmitSync,
+        Place::Queue => Row::QueueExecuteCommandLists,
+        Place::Join => Row::LateJoin,
+        Place::Most => Row::LateMost,
+        Place::Land => Row::Land,
+        Place::Release => Row::ReleaseHeld,
+        Place::Present => Row::QueuePresentX,
+        Place::Signal => Row::QueueSignal,
+        Place::Wait => Row::QueueWait,
+        Place::FrameWait => Row::FrameWait,
+    }
 }
 
 /// In `place` until the guard goes.
 pub(crate) fn enter(place: Place) -> Opened {
+    let rank = crate::cmdrank::enter(ranked(place));
     if !larp_tracy::ON {
-        return Opened { zone: None, outer: None };
+        return Opened { zone: None, outer: None, _rank: rank };
     }
     let zone = of(place);
     let outer = STAGE.with(|s| s.take());
-    Opened { zone: Some(zone), outer }
+    Opened { zone: Some(zone), outer, _rank: rank }
 }
 
 /// `Host::submit` until the guard goes: its first stage is the lock.
 pub(crate) fn submission() -> Opened {
+    let rank = crate::cmdrank::enter(ranked(Place::Lock));
     if !larp_tracy::ON {
-        return Opened { zone: None, outer: None };
+        return Opened { zone: None, outer: None, _rank: rank };
     }
     let zone = larp_tracy::zone!("submission");
     let outer = STAGE.with(|s| s.replace(Some(of(Place::Lock))));
-    Opened { zone: Some(zone), outer }
+    Opened { zone: Some(zone), outer, _rank: rank }
 }
 
 impl Drop for Opened {
@@ -167,6 +205,7 @@ impl Drop for Opened {
 
 /// The next stage of a submission (or the next part of a place).
 pub(crate) fn to(place: Place) {
+    crate::cmdrank::to(ranked(place));
     if !larp_tracy::ON {
         return;
     }
@@ -175,17 +214,32 @@ pub(crate) fn to(place: Place) {
     STAGE.with(|s| *s.borrow_mut() = Some(next));
 }
 
+/// A wait or host call's zone and the command ranking's place
+/// (`crate::cmdrank`), until it goes.
+#[must_use]
+pub(crate) struct Within {
+    _zone: Zone,
+    _rank: crate::cmdrank::Place,
+}
+
 /// A wait or host call, a zone until it goes.
-pub(crate) fn within(kind: Kind) -> Zone {
+pub(crate) fn within(kind: Kind) -> Within {
+    use crate::cmdrank::Row;
     use larp_tracy::location as at;
+    let _rank = crate::cmdrank::enter(match kind {
+        Kind::Landings => Row::WaitLandings,
+        Kind::Lock => Row::WaitLock,
+        Kind::Host => Row::HostCall,
+    });
     if !larp_tracy::connected() {
-        return Zone::off();
+        return Within { _zone: Zone::off(), _rank };
     }
-    Zone::at(match kind {
+    let _zone = Zone::at(match kind {
         Kind::Landings => at!("wait: landings or the card"),
         Kind::Lock => at!("wait: the submission lock"),
         Kind::Host => at!("host call"),
-    })
+    });
+    Within { _zone, _rank }
 }
 
 /// `f`, a host call of the layer's own ([`Kind::Host`]).

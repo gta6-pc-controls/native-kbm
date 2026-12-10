@@ -676,6 +676,22 @@ fn shader_index(path: &Path) -> io::Result<(HashSet<String>, u64)> {
     Ok((shaders, whole))
 }
 
+/// Writes `bytes` as the whole file at `path`: to a temporary name beside
+/// it, renamed over it once complete, so the file is always whole (ours:
+/// `super::inflight`'s quarantine list).
+pub(crate) fn write_whole(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
+    let mut tmp = path.as_os_str().to_owned();
+    tmp.push(format!(".tmp-{}", std::process::id()));
+    let tmp = std::path::PathBuf::from(tmp);
+    let written = std::fs::File::create(&tmp)
+        .and_then(|mut file| file.write_all(bytes).and_then(|()| file.sync_data()))
+        .and_then(|()| std::fs::rename(&tmp, path));
+    if written.is_err() {
+        let _ = std::fs::remove_file(&tmp);
+    }
+    written
+}
+
 /// Visit only complete records, hashing each container once from its actual bytes.
 fn visit_shaders<'a>(bytes: &'a [u8], mut visit: impl FnMut(blake3::Hash, &'a [u8])) -> u64 {
     if !bytes.starts_with(SHADERS_TAG) {
@@ -1184,6 +1200,19 @@ mod tests {
         assert!(stored.resolve("pixel", short_hash(blake3::hash(b"absent"))).is_none());
         assert!(stored.resolve_hex("pixel", "not in the file").is_none());
         for _ in 0..2 { assert!(Arc::ptr_eq(&live, &stored.resolve_hex("pixel", &live.hash).unwrap())); }
+    }
+
+    #[test]
+    fn a_file_written_whole_reads_back_and_leaves_no_temporary() {
+        let dir = std::env::temp_dir().join(format!("larp-whole-test-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("whole.txt");
+        write_whole(&path, b"first").unwrap();
+        write_whole(&path, b"second").unwrap();
+        assert_eq!(std::fs::read(&path).unwrap(), b"second");
+        let left: Vec<_> = std::fs::read_dir(&dir).unwrap().filter_map(Result::ok).map(|e| e.file_name()).collect();
+        assert_eq!(left.len(), 1, "no temporary file is left: {left:?}");
+        std::fs::remove_dir_all(&dir).unwrap();
     }
 
     #[test]

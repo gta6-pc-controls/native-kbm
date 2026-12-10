@@ -1,0 +1,209 @@
+name: Release (nossa)
+
+# Build pública do fork: larp.exe com o perfil `nossa` (teclado e mouse nativos
+# por padrão), testes, zip com SHA-256 e Release. Não é build oficial da LarpCity.
+
+on:
+  push:
+    tags: ['nossa-v*']
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: 'Tag da release (ex.: nossa-v1.3.0-1); criada no commit da branch escolhida'
+        required: true
+        type: string
+      prerelease:
+        description: 'Marcar como pre-release'
+        required: false
+        type: boolean
+        default: false
+      draft:
+        description: 'Criar como rascunho (publicar à mão depois)'
+        required: false
+        type: boolean
+        default: true
+
+permissions:
+  contents: read
+
+concurrency:
+  group: release-nossa
+  cancel-in-progress: false
+
+jobs:
+  guard:
+    name: Sem dados do jogo na árvore
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Arquivos e includes permitidos
+        shell: bash
+        run: |
+          set -euo pipefail
+          fail=0
+          tracked=$(git ls-files | grep -iE '\.(rbf0|#mt|ymt|ytd|ydr|rpf|yldb|ldbmt|gfx|xvd|dds)$' || true)
+          if [ -n "$tracked" ]; then
+            echo "::error::arquivos em formato do jogo no repositório:"; echo "$tracked"; fail=1
+          fi
+          for p in crates/larp-hle/src/keymaprow_prefabs crates/larp-hle/src/pagina_teclas_ui.tsv; do
+            if [ -e "$p" ]; then echo "::error::$p não entra na build pública"; fail=1; fi
+          done
+          found=$(grep -rhoE 'include_bytes!\("[^"]+"\)' crates apps | sort -u || true)
+          allowed=$(printf '%s\n' 'include_bytes!("bcpack-tables.bin")' 'include_bytes!("bcpack.rs")' | sort -u)
+          extra=$(comm -23 <(echo "$found") <(echo "$allowed"))
+          if [ -n "$extra" ]; then
+            echo "::error::include_bytes! fora da lista permitida:"; echo "$extra"; fail=1
+          fi
+          if awk -F'\t' '!/^#/ && NF > 10 { bad = 1 } END { exit !bad }' crates/larp-hle/src/pagina_teclas.tsv; then
+            echo "::error::pagina_teclas.tsv com mais de 10 colunas (textos do jogo por idioma)"; fail=1
+          fi
+          rdr2=$(grep -rln 'RDR2_TEXTS' crates || true)
+          if [ -n "$rdr2" ]; then
+            echo "::error::textos do RDR2 (RDR2_TEXTS) em:"; echo "$rdr2"; fail=1
+          fi
+          # Chaves e arquivos de texto de outros jogos dentro de literais de string (linhas de
+          # comentário que só citam o nome como referência não contam).
+          keys=$(grep -rnE --include='*.rs' '"[^"]*(MO_KEY_MAPPING|settings\.yldb)[^"]*"' crates apps \
+            | grep -vE '^[^:]+:[0-9]+:[[:space:]]*//' || true)
+          if [ -n "$keys" ]; then
+            echo "::error::MO_KEY_MAPPING/settings.yldb em literal de string:"; echo "$keys"; fail=1
+          fi
+          if [ -e tools/rdr2-nomes-graficos.py ]; then
+            echo "::error::tools/rdr2-nomes-graficos.py (gera textos do RDR2) não entra na build pública"; fail=1
+          fi
+          exit $fail
+
+  build:
+    name: Build pública (Windows)
+    needs: guard
+    runs-on: windows-latest
+    permissions:
+      contents: write
+    env:
+      CARGO_TERM_COLOR: always
+      RUST_BACKTRACE: 1
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - name: Tag e nome da build
+        id: meta
+        shell: bash
+        env:
+          EVENT: ${{ github.event_name }}
+          TAG_INPUT: ${{ inputs.tag }}
+        run: |
+          set -euo pipefail
+          if [ "$EVENT" = "workflow_dispatch" ]; then TAG="$TAG_INPUT"; else TAG="$GITHUB_REF_NAME"; fi
+          if ! [[ "$TAG" =~ ^nossa-v[0-9A-Za-z.+-]+$ ]]; then
+            echo "::error::a tag precisa ser nossa-v<versão>, não '$TAG'"; exit 1
+          fi
+          echo "tag=$TAG" >> "$GITHUB_OUTPUT"
+          # Título da janela e log: "LarpCity <isto>": deixa claro que é o fork.
+          echo "LARP_BUILD=$TAG (fork)" >> "$GITHUB_ENV"
+          echo "LARP_COMMIT=$GITHUB_SHA" >> "$GITHUB_ENV"
+
+      - name: Rust (a versão do rust-toolchain.toml)
+        uses: dtolnay/rust-toolchain@master
+        with:
+          toolchain: 1.98.1
+
+      - name: Cache do cargo
+        uses: Swatinem/rust-cache@v2
+        with:
+          key: nossa
+
+      - name: Testes do larp-hle
+        run: cargo test -p larp-hle
+
+      - name: Testes do larp-game (codec RBF0)
+        run: cargo test -p larp-game
+
+      - name: Testes do perfil nossa
+        run: cargo test -p larp --features nossa
+
+      - name: Build release (perfil nossa)
+        run: cargo build --release -p larp --features nossa
+
+      - name: Empacotar
+        id: pack
+        shell: pwsh
+        env:
+          TAG: ${{ steps.meta.outputs.tag }}
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $larp = Join-Path $PWD 'dist\Larp'
+          New-Item -ItemType Directory -Force (Join-Path $larp 'bin') | Out-Null
+          Copy-Item 'target\release\larp.exe' (Join-Path $larp 'bin\larp.exe')
+          Copy-Item 'LICENSE' (Join-Path $larp 'LICENSE-nossa.txt')
+          Copy-Item '.github\release-nossa\nossa.example.ini' (Join-Path $larp 'nossa.example.ini')
+          $exeHash = (Get-FileHash (Join-Path $larp 'bin\larp.exe') -Algorithm SHA256).Hash
+          $leia = (Get-Content '.github\release-nossa\LEIA-ME.txt' -Raw).
+            Replace('{{TAG}}', $env:TAG).
+            Replace('{{COMMIT}}', $env:GITHUB_SHA).
+            Replace('{{EXE_SHA256}}', $exeHash)
+          Set-Content -Path (Join-Path $larp 'LEIA-ME-nossa.txt') -Value $leia -Encoding utf8
+          $zip = "larp-$($env:TAG)-windows-nvidia.zip"
+          Compress-Archive -Path $larp -DestinationPath $zip -CompressionLevel Optimal
+          $zipHash = (Get-FileHash $zip -Algorithm SHA256).Hash
+          "$zipHash  $zip`n$exeHash  Larp/bin/larp.exe`n" | Set-Content -Path 'SHA256SUMS.txt' -Encoding ascii -NoNewline
+          "zip=$zip" >> $env:GITHUB_OUTPUT
+          "exe_sha=$exeHash" >> $env:GITHUB_OUTPUT
+          "zip_sha=$zipHash" >> $env:GITHUB_OUTPUT
+
+      - name: Notas da release
+        shell: pwsh
+        env:
+          TAG: ${{ steps.meta.outputs.tag }}
+          EXE_SHA: ${{ steps.pack.outputs.exe_sha }}
+          ZIP_SHA: ${{ steps.pack.outputs.zip_sha }}
+          ZIP: ${{ steps.pack.outputs.zip }}
+          REPO: ${{ github.repository }}
+        run: |
+          $notes = @"
+          **Fork build, not an official LarpCity build.** Official builds: https://github.com/larpcity/larp/releases
+
+          LarpCity **v1.3.0** (``f2d29fea``) + native keyboard and mouse, on by default (no .bat). Install: see LEIA-ME-nossa.txt in the zip, or the README of this branch.
+
+          - ``$($env:ZIP)`` SHA-256: ``$($env:ZIP_SHA)``
+          - ``Larp\bin\larp.exe`` SHA-256: ``$($env:EXE_SHA)``
+          - Source (GPL-3.0-or-later): https://github.com/$($env:REPO)/tree/$($env:GITHUB_SHA)
+
+          ---
+          **Build do fork, não é build oficial da LarpCity.** Base LarpCity v1.3.0 + teclado e mouse nativos ligados por padrão (sem .bat). Instalação no LEIA-ME-nossa.txt do zip. Código-fonte (GPL-3.0-or-later): https://github.com/$($env:REPO)/tree/$($env:GITHUB_SHA)
+          "@
+          Set-Content -Path 'notes.md' -Value $notes -Encoding utf8
+
+      - name: Guardar o pacote como artefato (30 dias)
+        uses: actions/upload-artifact@v4
+        with:
+          name: larp-${{ steps.meta.outputs.tag }}
+          path: |
+            ${{ steps.pack.outputs.zip }}
+            SHA256SUMS.txt
+          retention-days: 30
+          if-no-files-found: error
+
+      - name: Criar a release
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG: ${{ steps.meta.outputs.tag }}
+          ZIP: ${{ steps.pack.outputs.zip }}
+          PRERELEASE: ${{ inputs.prerelease }}
+          DRAFT: ${{ inputs.draft }}
+        run: |
+          set -euo pipefail
+          if gh release view "$TAG" >/dev/null 2>&1; then
+            echo "::error::a release $TAG já existe"; exit 1
+          fi
+          flags=()
+          if [ "${PRERELEASE:-false}" = "true" ]; then flags+=(--prerelease); fi
+          if [ "${DRAFT:-false}" = "true" ]; then flags+=(--draft); fi
+          gh release create "$TAG" "$ZIP" SHA256SUMS.txt \
+            --target "$GITHUB_SHA" \
+            --title "larp (fork) $TAG: native keyboard and mouse" \
+            --notes-file notes.md \
+            "${flags[@]}"

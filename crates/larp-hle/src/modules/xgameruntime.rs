@@ -222,7 +222,7 @@ pub extern "system" fn QueryApiImpl(
     else {
         return NOT_SUPPORTED;
     };
-    #[cfg(feature = "diagnostics")]
+    #[cfg(feature = "probes")]
     if tracing::enabled!(tracing::Level::DEBUG) {
         // Each runtime call site once: which title code uses which area, when.
         static CALLS: Mutex<Vec<String>> = Mutex::new(Vec::new());

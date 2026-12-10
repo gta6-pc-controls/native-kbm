@@ -24,6 +24,14 @@
 //! session draws with. Set `keep_graphics_pipelines = on` or
 //! `LARP_KEEP_GRAPHICS_PIPELINES=1` to retain those pipelines through first use.
 //!
+//! Those few thousand are known from earlier runs: the ones a draw asked
+//! for are listed (`super::created::note_drawn`, `drawn-pipelines.txt`)
+//! and kept resident from the hold on ([`keep_drawn_pipeline`], with the
+//! commit guard), loaded from their blobs before the title gets its input,
+//! so their first draw neither compiles nor loads. [`listed`] queues them
+//! first. (Our `used-pipelines.txt`/`LARP_KEEP_USED_MAX`/`LARP_KEEP_ALL`
+//! gave way to upstream's `drawn-pipelines.txt` in v1.1.12.)
+//!
 //! A compute pipeline is kept from its making on, as the title holds its
 //! own: it creates each of its few thousand before its world. They are the
 //! slowest to make again from a blob, a thread that dispatches with one not
@@ -257,6 +265,12 @@ impl Pending {
             if (keep_drawn || keep_quad || world) && made.is_some() && (prev + 1).is_multiple_of(DRAWN_COMMIT_CHECK_STRIDE) {
                 refresh_drawn_commit_guard();
             }
+            // Ours (logs only): kept made with no draw asking yet, as a draw
+            // of an earlier run asked for it (upstream's drawn residency),
+            // and refused by the host.
+            let ahead = made.is_some() && keep_drawn && self.asked.load(Ordering::Relaxed) == u64::MAX;
+            KEPT_AHEAD.fetch_add(u64::from(ahead), Ordering::Relaxed);
+            REFUSED_LISTED.fetch_add(u64::from(made.is_none()), Ordering::Relaxed);
             let _ = self.made.set(made);
         } else {
             RELEASED.fetch_add(1, Ordering::Relaxed);
@@ -473,19 +487,22 @@ fn refresh_drawn_commit_guard() {
     }
 }
 
-fn drawn_before(key: &str) -> bool {
+/// The keys of `drawn-pipelines.txt`, read once.
+fn drawn_set() -> &'static std::collections::HashSet<String> {
     static DRAWN: OnceLock<std::collections::HashSet<String>> = OnceLock::new();
-    DRAWN
-        .get_or_init(|| {
-            refresh_drawn_commit_guard();
-            let drawn = super::created::drawn();
-            tracing::info!(
-                count = drawn.len(),
-                "pipelines: graphics pipelines draws asked for in earlier runs are kept resident (LARP_KEEP_DRAWN_PIPELINES=0 to disable)"
-            );
-            drawn
-        })
-        .contains(key)
+    DRAWN.get_or_init(|| {
+        refresh_drawn_commit_guard();
+        let drawn = super::created::drawn();
+        tracing::info!(
+            count = drawn.len(),
+            "pipelines: graphics pipelines draws asked for in earlier runs are kept resident (LARP_KEEP_DRAWN_PIPELINES=0 to disable)"
+        );
+        drawn
+    })
+}
+
+fn drawn_before(key: &str) -> bool {
+    drawn_set().contains(key)
 }
 
 /// The host pipeline [`Pending::make`] ends with for a pipeline, or `None`
@@ -607,6 +624,11 @@ impl SystemCommit {
 static KEPT_FOR_DRAWS: AtomicU64 = AtomicU64::new(0);
 static KEPT_COMPUTE: AtomicU64 = AtomicU64::new(0);
 static RELEASED: AtomicU64 = AtomicU64::new(0);
+/// Graphics pipelines kept made with nothing asking yet, as a draw of an
+/// earlier run asked for them ([`keep_drawn_pipeline`]).
+static KEPT_AHEAD: AtomicU64 = AtomicU64::new(0);
+/// Pipelines the host refused (no host pipeline, kept as the answer).
+static REFUSED_LISTED: AtomicU64 = AtomicU64::new(0);
 
 /// Signalled whenever a worker has made a pipeline.
 static DONE: (Mutex<()>, Condvar) = (Mutex::new(()), Condvar::new());
@@ -720,7 +742,10 @@ fn budgeted_wait(
 fn quad_variant_waits() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
     *ON.get_or_init(|| {
-        let on = std::env::var("LARP_QUAD_VARIANT_WAIT").as_deref() == Ok("1");
+        // `LARP_QUAD_WAIT=1`: our name for the same switch before upstream's
+        // #1640 (v1.2.1) made this rule its own; kept so old launchers still work.
+        let on = std::env::var("LARP_QUAD_VARIANT_WAIT").as_deref() == Ok("1")
+            || std::env::var("LARP_QUAD_WAIT").as_deref() == Ok("1");
         if on {
             tracing::info!("pipelines: draws wait for their quad mask variant being made (LARP_QUAD_VARIANT_WAIT)");
         }
@@ -1453,13 +1478,18 @@ fn listed() {
         // passed over undescribed (`Pending::make`).
         super::manifest::load();
         let with_variant = super::created::quads();
-        let [mut queued, mut variants] = [0u64; 2];
+        // Ours: the ones draws of earlier runs asked for (upstream's
+        // `drawn-pipelines.txt`, kept resident: [`keep_drawn_pipeline`]) go
+        // first; the rest after, in the order upstream reads them (only their
+        // shared handle is put aside meanwhile).
+        let drawn = keep_drawn_pipelines_enabled().then(drawn_set);
+        let [mut queued, mut variants, mut used_queued] = [0u64; 3];
+        let mut later = Vec::new();
         // What is read here is also what the first save of the list needs
         // of the files (`super::created::seed`), so that the blobs' writer
         // does not read and key them again; only when both read whole.
         let read = super::blobs::dir().map(|dir| super::created::read_listed(dir, |pending| {
             let p = shared(pending);
-            queue(&p);
             queued += 1;
             // `LARP_QUAD_PREWARM=1`: also every pipeline that can take the
             // quad sample mask (the title's dithered fade-in), not only those
@@ -1474,14 +1504,33 @@ fn listed() {
             // used before, as guessed ones caused real creations on warm
             // starts. `takes_quad_mask` keeps the guess to pipelines that can
             // take the mask at all.
-            if let Some(g) = p.graphics.as_deref()
-                && (with_variant.contains(p.key()) || (quad_prewarm() && g.takes_quad_mask()))
-            {
-                queue(&shared(Pending::quad_of(&p)));
-                variants += 1;
+            let variant = p
+                .graphics
+                .as_deref()
+                .is_some_and(|g| with_variant.contains(p.key()) || (quad_prewarm() && g.takes_quad_mask()))
+                .then(|| shared(Pending::quad_of(&p)));
+            variants += u64::from(variant.is_some());
+            let first = drawn
+                .as_ref()
+                .is_some_and(|d| d.contains(p.key()) || variant.as_ref().is_some_and(|v| d.contains(v.key())));
+            if first {
+                used_queued += 1;
+                queue(&p);
+                if let Some(v) = &variant {
+                    queue(v);
+                }
+            } else {
+                later.push((Arc::clone(&p), variant));
             }
             p
         }));
+        for (p, variant) in &later {
+            queue(p);
+            if let Some(v) = variant {
+                queue(v);
+            }
+        }
+        drop(later);
         let without_shader = match read {
             Some(Ok(read)) => {
                 let n = read.without_shader;
@@ -1497,6 +1546,7 @@ fn listed() {
         tracing::info!(
             listed = queued + without_shader,
             queued,
+            used_by_draws_first = used_queued,
             quad_mask_variants = variants,
             without_a_stored_shader = without_shader,
             ms = began.elapsed().as_millis() as u64,
@@ -1662,6 +1712,12 @@ fn progress() {
                 let since = *empty_since.get_or_insert_with(Instant::now);
                 if hold && LISTED_QUEUED.load(Ordering::Relaxed) && since.elapsed() >= HOLD_EMPTY {
                     note_hold_ended();
+                    let _ = AT_HOLD_END.set([
+                        super::blobs::MADE.load(Ordering::Relaxed),
+                        super::blobs::LOADED.load(Ordering::Relaxed),
+                        MADE_HERE.load(Ordering::Relaxed),
+                        REFUSED_LISTED.load(Ordering::Relaxed),
+                    ]);
                     HOLD.store(false, Ordering::Relaxed);
                     let (shader_cache_hits, shader_cache_misses) = crate::shader_cache::counts();
                     // The `_s` times are thread-seconds summed over every
@@ -1684,6 +1740,8 @@ fn progress() {
                         shader_cache_hits,
                         shader_cache_misses,
                         worker_priority_boosts = BOOSTS.load(Ordering::Relaxed),
+                        kept_ahead = KEPT_AHEAD.load(Ordering::Relaxed),
+                        refused = REFUSED_LISTED.load(Ordering::Relaxed),
                         "pipelines: every queued one is made, the title gets its input"
                     );
                     if quad_prewarm() {
@@ -2433,6 +2491,7 @@ static HOLD_PEAK: AtomicU64 = AtomicU64::new(0);
 /// a batch of 10 or more.
 fn say_drained() {
     use super::blobs::{LOADED, MADE};
+    say_after_hold("the queue ran out");
     if PEAK.swap(0, Ordering::Relaxed) >= 10 {
         let (from_blob, compiled) = super::blobs::in_play_counts();
         tracing::debug!(
@@ -2449,6 +2508,7 @@ fn say_drained() {
             blocked_ms_total = format_args!("{:.3}", blocked_ms()),
             kept_for_draws = KEPT_FOR_DRAWS.load(Ordering::Relaxed),
             kept_compute = KEPT_COMPUTE.load(Ordering::Relaxed),
+            kept_ahead = KEPT_AHEAD.load(Ordering::Relaxed),
             released_unasked = RELEASED.load(Ordering::Relaxed),
             not_made_blob_on_disk = super::blobs::PASSED_OVER.load(Ordering::Relaxed),
             lasting_waits_kept = KEPT[0].load(Ordering::Relaxed),
@@ -2468,6 +2528,44 @@ fn say_drained() {
             "host pipelines: all made"
         );
     }
+}
+
+/// Host pipeline counts when the hold ended ([`progress`]): compiled
+/// (`blobs::MADE`), loaded (`blobs::LOADED`), made by title threads
+/// ([`MADE_HERE`]), refused ([`REFUSED_LISTED`]).
+static AT_HOLD_END: OnceLock<[u64; 4]> = OnceLock::new();
+
+/// What was made after the hold ended, the measure of what is left to
+/// stutter on: `after_hold_compiled` (the driver compiled with no blob),
+/// `after_hold_loaded` (made from its blob after the hold, mostly at a first
+/// draw), `after_hold_by_title_threads` (made on a thread of the title that
+/// waited: in its frame). Said `at` the queue running out and at the end,
+/// when something changed since it was last said.
+pub(crate) fn say_after_hold(at: &str) {
+    static SAID: Mutex<Option<[u64; 3]>> = Mutex::new(None);
+    let Some(start) = AT_HOLD_END.get() else { return };
+    let now = [
+        super::blobs::MADE.load(Ordering::Relaxed).saturating_sub(start[0]),
+        super::blobs::LOADED.load(Ordering::Relaxed).saturating_sub(start[1]),
+        MADE_HERE.load(Ordering::Relaxed).saturating_sub(start[2]),
+    ];
+    {
+        let mut said = SAID.lock().unwrap_or_else(|e| e.into_inner());
+        if *said == Some(now) && at != "the end" {
+            return;
+        }
+        *said = Some(now);
+    }
+    tracing::info!(
+        at,
+        after_hold_compiled = now[0],
+        after_hold_loaded = now[1],
+        after_hold_by_title_threads = now[2],
+        kept_ahead = KEPT_AHEAD.load(Ordering::Relaxed),
+        refused_listed = REFUSED_LISTED.load(Ordering::Relaxed).saturating_sub(start[3]),
+        refused_at_hold = start[3],
+        "pipelines: after the hold (0 compiled and 0 by title threads: nothing left to stutter on)"
+    );
 }
 
 /// Breakable-glass alpha prepass pixel shader that crashes AMD's `amdxc64`
@@ -2550,8 +2648,18 @@ fn preload_done(made: u64) {
     while !flushed(super::blobs::queued_writes(), began.elapsed(), limit) {
         std::thread::sleep(Duration::from_millis(100));
     }
+    // Ours: what came meanwhile (the drawn and quad lists among it), and
+    // the in-flight diary closed as at a clean end (`super::inflight`).
+    super::blobs::save_created();
+    super::inflight::clean_end();
     let not_written = super::blobs::queued_writes();
-    tracing::info!(made, blobs_not_written = not_written, "pipelines: preload done, leaving");
+    tracing::info!(
+        made,
+        blobs_not_written = not_written,
+        s = began.elapsed().as_secs(),
+        kept_ahead = KEPT_AHEAD.load(Ordering::Relaxed),
+        "pipelines: preload done, leaving"
+    );
     std::process::exit(0);
 }
 
@@ -2882,6 +2990,22 @@ mod tests {
         assert!(drawn_commit_headroom_low(DRAWN_LOW_COMMIT_HEADROOM_BYTES - 1));
         assert!(!drawn_commit_headroom_low(DRAWN_LOW_COMMIT_HEADROOM_BYTES));
         assert!(!drawn_commit_headroom_low(16 << 30));
+    }
+
+    #[test]
+    fn adapter_stamp_is_fixed_and_follows_the_driver() {
+        let a = crate::host::stamp_of(0x10de, 0x2c05, 0x1234_5678, 0xa1, 0x0020_0010_0001_0002);
+        assert_eq!(a, crate::host::stamp_of(0x10de, 0x2c05, 0x1234_5678, 0xa1, 0x0020_0010_0001_0002));
+        assert_eq!(a.len(), 16);
+        assert!(a.bytes().all(|b| b.is_ascii_hexdigit()));
+        assert_ne!(a, crate::host::stamp_of(0x10de, 0x2c05, 0x1234_5678, 0xa1, 0x0020_0010_0001_0003));
+        assert_ne!(a, crate::host::stamp_of(0x10de, 0x2c06, 0x1234_5678, 0xa1, 0x0020_0010_0001_0002));
+    }
+
+    #[test]
+    fn saves_are_spaced_by_the_hold() {
+        assert_eq!(super::super::blobs::save_every_ms(true), 20_000);
+        assert_eq!(super::super::blobs::save_every_ms(false), 2_000);
     }
 
     #[test]

@@ -1528,6 +1528,12 @@ pub(crate) fn view(handle: u64) -> Option<View> {
         return None;
     }
     let [tag, i, generation] = read_record::<3>(handle);
+    view_of([tag, i, generation])
+}
+
+/// [`view`] of a record's first three words read already (a table's entry
+/// gathered at the title's fill, `crate::nativetables`).
+pub(crate) fn view_of([tag, i, generation]: [u32; 3]) -> Option<View> {
     if tag != VIEW_TAG {
         return None;
     }
@@ -1562,7 +1568,13 @@ pub(crate) struct Record {
 pub(crate) fn staged_record(handle: u64) -> Option<Record> {
     // (The handle is a view's descriptor slot the title passes back, 32
     // bytes.)
-    let [tag, i, generation, a, b, c, d, e] = read_record::<8>(handle);
+    staged_record_of(read_record::<8>(handle))
+}
+
+/// [`staged_record`] of a record's eight words read already (a table's
+/// entry gathered at the title's fill, `crate::nativetables`).
+pub(crate) fn staged_record_of(words: [u32; 8]) -> Option<Record> {
+    let [tag, i, generation, a, b, c, d, e] = words;
     (tag == VIEW_TAG && generation >> KIND_SHIFT != CONSTANT).then_some(Record { i, generation, carried: [a, b, c, d, e] })
 }
 
@@ -2016,5 +2028,47 @@ mod tests {
         assert_eq!(norm_uav[10], uav[10]);
         assert_eq!(norm_uav[11], uav[11]);
         assert_eq!(&norm_uav[12..], &[0; 4]);
+    }
+}
+
+#[cfg(test)]
+mod native_head_tests {
+    use super::{CONSTANT, KIND_SHIFT, MIP, PLACED, VIEW_TAG, read_record, staged_record, staged_record_of, view, view_of, write_words};
+
+    /// A view heap's slots, 32 bytes each, as the title's heap aligns them.
+    #[repr(C, align(32))]
+    struct Slots([[u64; 4]; 8]);
+
+    /// A table's entries read from title memory under the record lock (the
+    /// translation at the draw) and from the 32 bytes gathered at the fill
+    /// (`crate::nativetables`) give the same record and the same view.
+    #[test]
+    fn a_gathered_entry_reads_as_the_record_in_memory() {
+        let mut slots = Box::new(Slots([[0; 4]; 8]));
+        let base = slots.0.as_mut_ptr() as u64;
+        let kinds = [
+            (7, 3, Some([1, 2, 3, 4, 5])),
+            (9, CONSTANT << KIND_SHIFT | 4, Some([0; 5])),
+            (0x1234, PLACED << KIND_SHIFT | 0x55, Some([6, 7, 8, 9, 10])),
+            (0x99, MIP << KIND_SHIFT | 1, Some([0; 5])),
+            (11, 12, None),
+        ];
+        for (n, &(i, generation, carried)) in kinds.iter().enumerate() {
+            write_words(base + 32 * n as u64, i, generation, carried);
+        }
+        // Slot 6: no record (zeros); slot 7: another tag.
+        slots.0[7][0] = 0xDEAD_BEEF;
+        for n in 0..8u64 {
+            let handle = base + 32 * n;
+            // SAFETY: a slot of the heap above.
+            let head = unsafe { (handle as *const [u64; 4]).read_unaligned() };
+            let words = crate::nativetables::words_of(head);
+            assert_eq!(words, read_record::<8>(handle), "slot {n}: the words");
+            let (a, b) = (staged_record(handle), staged_record_of(words));
+            assert_eq!(a.map(|r| (r.i, r.generation, r.carried)), b.map(|r| (r.i, r.generation, r.carried)), "slot {n}");
+            assert_eq!(view(handle), view_of([words[0], words[1], words[2]]), "slot {n}: the view");
+        }
+        assert!(staged_record(base).is_some_and(|r| r.i == 7) && read_record::<1>(base) == [VIEW_TAG]);
+        assert!(staged_record(base + 32).is_none(), "a constant buffer view's record is not staged");
     }
 }

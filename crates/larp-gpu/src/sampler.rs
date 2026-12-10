@@ -42,6 +42,15 @@ impl Fields {
             2 => 3,
             _ => u32::from(compares),
         };
+        // The anisotropy the title's Graphics page asked for
+        // (`crate::display`, RDR2's anisotropicFiltering): every
+        // anisotropic sampler takes it, and so does a plain trilinear one
+        // (linear magnification, minification and mips), as a driver's
+        // forced anisotropic filtering does. 0: the title's own; 1: off
+        // (anisotropic samplers at 1x).
+        let forced = crate::display::anisotropy();
+        let trilinear = linear(self.min) == 1 && linear(self.mag) == 1 && self.mip == 2 && reduction == 0;
+        let aniso = aniso || (forced > 1 && trilinear);
         let filter = if aniso {
             0x55
         } else {
@@ -54,7 +63,7 @@ impl Fields {
             AddressW: D3D12_TEXTURE_ADDRESS_MODE(self.address[2] as i32),
             MipLODBias: self.bias,
             MaxAnisotropy: if aniso {
-                self.anisotropy.clamp(1, 16)
+                if forced > 0 { forced.min(16) } else { self.anisotropy.clamp(1, 16) }
             } else {
                 1
             },

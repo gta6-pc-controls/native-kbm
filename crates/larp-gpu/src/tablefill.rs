@@ -40,6 +40,10 @@ pub(crate) enum Described {
     /// The table of a fill, with the layout the fill was given (title data,
     /// `rage_desc_table_layout`).
     Transient(u64),
+    /// The table of a fill whose entries were gathered at the fill, with
+    /// its layout (`crate::nativetables`): built from the gather, which the
+    /// table's list holds (`crate::draw`'s `Built::gather`).
+    Native(u64),
     /// Persistent table `i` of the title's array.
     Persistent(u32),
 }
@@ -93,6 +97,15 @@ pub fn filled(table: u64, layout: u64) {
     NOTE.set((table, layout));
 }
 
+/// [`filled`], from the detour of the graphics context's fill
+/// (`descriptor_table_fill`), which the switch `LARP_NATIVE_TABLES` may
+/// gather (`crate::nativetables`): after the title's fill returned, on its
+/// thread.
+pub fn filled_gathering(table: u64, layout: u64) {
+    filled(table, layout);
+    crate::nativetables::gathered(table, layout);
+}
+
 /// The layout of the calling thread's last fill, if it filled the table at
 /// `table`, which the thread binds now: the note is taken. A table with a
 /// note is a table just filled, whatever was bound at its address before.
@@ -117,7 +130,7 @@ pub(crate) fn unfilled(table: u64) -> Described {
 pub(crate) fn entries(described: Described, out: &mut Vec<u32>) -> Option<u32> {
     let (layout, persistent) = match described {
         Described::None => return None,
-        Described::Transient(layout) => (layout, false),
+        Described::Transient(layout) | Described::Native(layout) => (layout, false),
         Described::Persistent(i) => (*persistent()?.layouts.get(i as usize)?, true),
     };
     if layout == 0 {

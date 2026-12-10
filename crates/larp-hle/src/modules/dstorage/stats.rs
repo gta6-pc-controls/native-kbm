@@ -37,13 +37,13 @@ pub(super) enum Served {
     Failed,
 }
 
-#[cfg(feature = "diagnostics")]
+#[cfg(feature = "probes")]
 pub(super) use on::*;
 
-#[cfg(not(feature = "diagnostics"))]
+#[cfg(not(feature = "probes"))]
 pub(super) use off::*;
 
-#[cfg(not(feature = "diagnostics"))]
+#[cfg(not(feature = "probes"))]
 mod off {
     use super::{Phase, Served};
 
@@ -67,7 +67,7 @@ mod off {
     pub(crate) fn refused() {}
 }
 
-#[cfg(feature = "diagnostics")]
+#[cfg(feature = "probes")]
 mod on {
     use std::cell::Cell;
     use std::sync::Mutex;

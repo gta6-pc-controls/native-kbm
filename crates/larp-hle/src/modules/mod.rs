@@ -19,6 +19,7 @@ pub mod files;
 pub mod gameinput;
 pub mod kernel;
 pub mod lifecycle;
+pub mod locale;
 pub mod media;
 pub mod net;
 pub mod placement;
@@ -61,6 +62,7 @@ pub(crate) fn all_with(title_memory: bool) -> Vec<HleModule> {
         dstorage::module(),
         files::module(),
         lifecycle::module(),
+        locale::module(),
         net::module(),
         placement::module(),
         waits::module(),

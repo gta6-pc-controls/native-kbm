@@ -1104,7 +1104,7 @@ pub extern "system" fn XMemMapPhysicalPages(
     pages: *const usize,
 ) -> *mut c_void {
     let base = address as usize;
-    #[cfg(feature = "diagnostics")]
+    #[cfg(feature = "probes")]
     count_change(n, !pages.is_null());
     let mut physical = physical();
     // Pages already shown where the title maps them are left as they are.
@@ -1186,7 +1186,7 @@ pub extern "system" fn XMemMapPhysicalPages(
     address
 }
 
-#[cfg(feature = "diagnostics")]
+#[cfg(feature = "probes")]
 thread_local! {
     /// Whether the thread is in `XMemMapPhysicalPagesScatter`.
     static IN_SCATTER: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
@@ -1196,7 +1196,7 @@ thread_local! {
 /// (`map`) or clearing them, counted by who called: the scattered mapping,
 /// or the title from where it returns to (taken from the stack; first frame
 /// skipped is this function, the second `XMemMapPhysicalPages`).
-#[cfg(feature = "diagnostics")]
+#[cfg(feature = "probes")]
 #[inline(never)]
 fn count_change(n: usize, map: bool) {
     let origin = if IN_SCATTER.get() {
@@ -1285,7 +1285,7 @@ pub extern "system" fn XMemMapPhysicalPagesScatter(
     // away whole and maps the rest again; a title thread touching the rest
     // in that moment faults, waits and goes on
     // (`larp_gpu::title_memory_remapping`'s handler).
-    #[cfg(feature = "diagnostics")]
+    #[cfg(feature = "probes")]
     {
         // SAFETY: the title passes `n` addresses and, unless null, `n` pages.
         let (addresses, pages) = unsafe {
@@ -1300,7 +1300,7 @@ pub extern "system" fn XMemMapPhysicalPagesScatter(
         larp_gpu::mapping_note(2, runs as u64);
     }
     // The runs' calls below are counted as the scattered mapping's.
-    #[cfg(feature = "diagnostics")]
+    #[cfg(feature = "probes")]
     let _scattering = {
         struct Scattering;
         impl Drop for Scattering {

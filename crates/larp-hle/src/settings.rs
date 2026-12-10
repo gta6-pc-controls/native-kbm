@@ -34,7 +34,7 @@ use larp_game::settings::{BLOCK_SIZE, Kind, SETTINGS, Setting, Target, When, siz
 
 pub use menu::{
     BACK, CONFIRM, DOWN, FIRST_PERSON, LEFT, NEXT_PAGE, PREV_PAGE, RESET, RESET_ALL, RIGHT, TOGGLE, UP, from_pad,
-    input_with_state, is_open,
+    input_with_state, is_open, is_open_now,
 };
 #[cfg(test)]
 pub(crate) use menu::{SWALLOW_MAX, Swallow};
@@ -62,6 +62,19 @@ struct Opt {
     env: Option<(String, f64)>,
 }
 
+/// Why a change that needs the title's frame reset waits while the game is
+/// in play (`settings/file.rs` gives its words).
+pub(crate) const IN_PLAY_REASON: &str = "the title's frame reset is held while the game is in play";
+
+/// `when` as the hooks allow it, held for the next start when it needs the
+/// title's frame reset and the game is in play.
+fn held_in_play(when: When, in_play: bool) -> When {
+    match when {
+        When::Reset if in_play => When::Start(IN_PLAY_REASON),
+        w => w,
+    }
+}
+
 impl Opt {
     /// The number this run writes, if any.
     fn written(&self) -> Option<f64> {
@@ -72,8 +85,15 @@ impl Opt {
     }
 
     /// When a change takes effect in this run. One of the layer's own
-    /// options does not go through the title's settings manager.
+    /// options does not go through the title's settings manager. A change
+    /// that needs the title's frame reset waits for the next start while
+    /// the game is in play (`larp_gpu::frame_reset`: the reset frees what
+    /// the next frame still uses).
     fn when(&self, live: bool) -> When {
+        held_in_play(self.when_by_hooks(live), larp_gpu::frame_reset::in_play())
+    }
+
+    fn when_by_hooks(&self, live: bool) -> When {
         match self.def.when {
             _ if matches!(self.def.target, Target::HudPlacement | Target::HudScale)
                 && larp_gpu::hud_layout::virtual_hud() =>
@@ -458,6 +478,103 @@ fn ours_status(target: Target) -> String {
 
 pub use extra::{set_by_menu, shader_heap_is};
 
+/// The title's own settings page (`crate::graphicsmenu`, `LARP_GRAPHICS_MENU=1`)
+/// changed a value the layer has option `key` for: the option takes the
+/// choice whose number is `value`, as the F10 menu would take it (kept in
+/// the file, given to the title or the layer at once or at the next start).
+/// What happened, for the log.
+pub(crate) fn change_from_title_menu(key: &str, value: f64) -> String {
+    let mut guard = state();
+    let Some(s) = guard.as_mut() else {
+        return "the layer's settings are not loaded: not given".to_owned();
+    };
+    let Some(o) = s.opts.iter().position(|o| o.def.key == key) else {
+        return format!("no option {key}: not given");
+    };
+    let def = s.opts[o].def;
+    let Some(i) = def.choices.iter().position(|c| (c.value - value).abs() < 1e-4) else {
+        let takes: Vec<&str> = def.choices.iter().map(|c| c.text).collect();
+        return format!("{key} takes {}: {value} not given", takes.join(", "));
+    };
+    if s.opts[o].wanted == Some(i) {
+        return format!("{key} is already {}", def.choices[i].text);
+    }
+    let fixed = s.opts[o].env.as_ref().map(|e| e.0.clone());
+    menu::change(s, o, Some(i));
+    match (fixed, def.env) {
+        (Some(text), Some(var)) => format!(
+            "{key} -> {} kept in the file, but {var}={text} fixes the option and wins",
+            def.choices[i].text
+        ),
+        _ => format!("{key} -> {} (as the F10 menu does; its line above says when)", def.choices[i].text),
+    }
+}
+
+/// A start option of the menu's own file (`extra::STARTS`: `display_mode`,
+/// `stretch`...) set from the title's own settings page
+/// (`crate::videooptions`) to its value `value`, as the F10 menu sets it:
+/// kept for the next start, `display_mode` also at once. What happened,
+/// for the log.
+pub(crate) fn start_option_from_title_menu(key: &str, value: &str) -> String {
+    let mut guard = state();
+    let Some(s) = guard.as_mut() else {
+        return "the layer's settings are not loaded: not kept".to_owned();
+    };
+    let Some(i) = extra::start(key) else {
+        return format!("no start option {key}: not kept");
+    };
+    let Some(to) = extra::STARTS[i].values.iter().position(|(v, _)| *v == value) else {
+        return format!("{key} has no value {value}: not kept");
+    };
+    if extra::current(s, i) == to {
+        return format!("{key} is already {value}");
+    }
+    extra::set(s, i, to);
+    if extra::fixed(i) {
+        format!("{key} -> {value} kept in the menu file, but {} fixes it this run", extra::STARTS[i].first.unwrap_or_default())
+    } else {
+        format!("{key} -> {value} (as the F10 menu does; its line above says when)")
+    }
+}
+
+/// A start option's value as kept (its default when not kept).
+pub(crate) fn start_option(key: &str) -> Option<&'static str> {
+    let guard = state();
+    let s = guard.as_ref()?;
+    let i = extra::start(key)?;
+    Some(extra::STARTS[i].values[extra::current(s, i)].0)
+}
+
+/// A value the layer keeps in the menu's own file (`menu_style.ini`) for
+/// the title's settings page (`crate::videooptions`).
+pub(crate) fn kept_value(key: &str) -> Option<String> {
+    let guard = state();
+    menu::value(guard.as_ref()?, key)
+}
+
+/// Keeps (or, `None`, takes out) a value in the menu's own file. False if
+/// the settings are not loaded.
+pub(crate) fn keep_value(key: &str, to: Option<&str>) -> bool {
+    let mut guard = state();
+    let Some(s) = guard.as_mut() else { return false };
+    menu::set_value(s, key, to);
+    true
+}
+
+/// The number one of the layer's options puts in this run (the
+/// environment's, else the file's), if any.
+pub(crate) fn option_written(key: &str) -> Option<f64> {
+    let guard = state();
+    guard.as_ref()?.opts.iter().find(|o| o.def.key == key)?.written()
+}
+
+/// The title's own value of one of the layer's options, as its first
+/// settings block carried it (none before that block).
+pub(crate) fn option_title(key: &str) -> Option<f64> {
+    let guard = state();
+    guard.as_ref()?.opts.iter().find(|o| o.def.key == key)?.title
+}
+
 /// The menu's own file beside the settings file (`menu::menu_file`).
 fn menu_path(settings: &Path) -> PathBuf {
     settings.with_file_name("menu_style.ini")
@@ -787,6 +904,8 @@ pub fn load(path: PathBuf) {
             crate::modules::gameinput::mouse::handle_window_message,
         ));
     }
+    // The title's settings page's own choices kept in the menu file.
+    crate::videooptions::loaded();
 }
 
 /// Alt+Enter switched the window, on the window's thread (`larp_gpu::on_alt_enter`).
@@ -800,11 +919,12 @@ fn alt_enter_switched(borderless: bool) {
 /// condition if `live` (else every change waits for the next start).
 pub fn hooked(manager: &'static SettingsManager, live: bool) {
     LIVE.store(live, Ordering::Relaxed);
+    crate::graphicsmenu::settings_hooked(manager.current_at);
     if let Some(s) = state().as_mut() {
         s.manager = Some(manager);
         s.live = live;
     }
-    #[cfg(feature = "diagnostics")]
+    #[cfg(feature = "probes")]
     if live {
         let _ = count::TABLE.set(manager);
         larp_gpu::on_report(count::report);
@@ -887,7 +1007,7 @@ pub fn lod_scale_once() {
 /// saw since the last report, so a run's log says whether a change made in
 /// the menu was given, held by a flag of the manager ([`asking`] gives
 /// nothing while either is set), and committed by an update.
-#[cfg(feature = "diagnostics")]
+#[cfg(feature = "probes")]
 mod count {
     use std::sync::OnceLock;
     use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
@@ -1101,6 +1221,8 @@ unsafe fn put(block: *mut u8, target: Target, v: f64) {
 /// `block` must be the title's settings block, [`BLOCK_SIZE`] bytes,
 /// writable, and not read by another thread meanwhile.
 pub unsafe fn applying(block: *mut u8) {
+    // SAFETY: the caller's block (`LARP_GRAPHICS_MENU`: its diff, before ours go in).
+    unsafe { crate::graphicsmenu::applying(block) };
     let mut guard = state();
     let Some(s) = guard.as_mut() else { return };
     let first = !s.applied;
@@ -1155,7 +1277,7 @@ pub unsafe fn applying(block: *mut u8) {
 ///
 /// # Safety
 /// `manager` must be the title's settings manager.
-#[cfg(feature = "diagnostics")]
+#[cfg(feature = "probes")]
 pub unsafe fn updating(manager: usize) {
     // SAFETY: the caller's.
     unsafe { count::entered(manager) };
@@ -1187,12 +1309,13 @@ pub unsafe fn updating(manager: usize) {
 /// update's condition.
 pub unsafe fn asking(manager: usize) {
     lod_scale_once();
-    #[cfg(feature = "diagnostics")]
+    crate::graphicsmenu::frame(manager);
+    #[cfg(feature = "probes")]
     count::asked();
     if !QUEUED.load(Ordering::Acquire) {
         return;
     }
-    #[cfg(feature = "diagnostics")]
+    #[cfg(feature = "probes")]
     count::waiting();
     let mut guard = state();
     let Some(s) = guard.as_mut() else { return };
@@ -1203,7 +1326,7 @@ pub unsafe fn asking(manager: usize) {
             || ((manager + m.restart_flag_at) as *const u8).read() != 0
     };
     if busy {
-        #[cfg(feature = "diagnostics")]
+        #[cfg(feature = "probes")]
         count::held();
         return;
     }
@@ -1243,7 +1366,7 @@ pub unsafe fn asking(manager: usize) {
             std::mem::transmute(*((vtable + m.set_slot) as *const usize));
         set(manager, block as usize)
     };
-    #[cfg(feature = "diagnostics")]
+    #[cfg(feature = "probes")]
     count::given(changed & 1 != 0);
     println!(
         "settings       given at once to the title's settings manager ({}): {}{}",
@@ -1281,9 +1404,19 @@ mod tests {
     use larp_game::settings::{BLOCK_SIZE, SETTINGS, Setting, Target, size_of};
 
     use super::{
-        Opt, Pick, State, applying, env, file, get, legacy_ui_size, lod_hold, lod_say, menu,
-        parse, put, state,
+        IN_PLAY_REASON, Opt, Pick, State, applying, env, file, get, held_in_play, legacy_ui_size,
+        lod_hold, lod_say, menu, parse, put, state,
     };
+
+    #[test]
+    fn a_frame_reset_change_waits_for_the_next_start_in_play() {
+        use larp_game::settings::When;
+        assert_eq!(held_in_play(When::Reset, true), When::Start(IN_PLAY_REASON));
+        assert_eq!(held_in_play(When::Reset, false), When::Reset);
+        // Only what needs the reset is held.
+        assert_eq!(held_in_play(When::Now, true), When::Now);
+        assert_eq!(held_in_play(When::Start("x"), true), When::Start("x"));
+    }
 
     #[test]
     fn output_size_parses_exact_and_shorthand_presets() {

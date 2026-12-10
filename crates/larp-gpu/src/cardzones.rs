@@ -94,11 +94,18 @@
 //! behind its last timestamp. That last is measured: one
 //! close in [`PROBE_EVERY`] reads its timestamps back twice with a
 //! timestamp between, and the report scales what the first took.
+//!
+//! The GPU ranking (`LARP_GPU_RANK=1`, [`rank`]) takes the same
+//! timestamps (marks by targets and program, as for the profiler, plus
+//! one where the title's render phase changes, [`phase_edge`]) and ranks
+//! the card's time by the title's render phases ([`title_phase`]), with
+//! the title's draws, dispatches, indirect executions, barriers and copies
+//! counted in each stretch ([`count`]).
 
 use crate::host::HostList;
 use std::borrow::Cow;
 use std::cell::{Cell, RefCell};
-use std::sync::atomic::{AtomicU8, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicU8, AtomicU32, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Mutex, OnceLock};
 use windows::Win32::Graphics::Direct3D12::{
     D3D12_HEAP_FLAG_NONE, D3D12_HEAP_PROPERTIES, D3D12_HEAP_TYPE_READBACK, D3D12_QUERY_HEAP_DESC,
@@ -108,6 +115,14 @@ use windows::Win32::Graphics::Direct3D12::{
 };
 use windows::Win32::Graphics::Dxgi::Common::DXGI_SAMPLE_DESC;
 use windows::core::Interface;
+
+mod cpupath;
+pub use cpupath::Ev as CpuEv;
+mod rank;
+use rank::{
+    OWN_CLOSED, OWN_LAND_NS, OWN_LANDED, OWN_RECORD_NS, OWN_STAMPS, PHASES_ENTERED, RANK_OWN, TITLE_EVENTS, rank_frame,
+    rank_sum, report as rank_report,
+};
 
 /// The mark at the start of a list ([`own`]): what the title records before
 /// its first draw or dispatch there (clears, copies, barriers).
@@ -120,17 +135,184 @@ pub(crate) const START: &str = "list start, before a draw or dispatch";
 /// hold otherwise.
 pub(crate) const AFTER_UPSCALER: &str = "the title's work behind its upscaler dispatch";
 
+/// The switches, read once into one byte ([`mode`]): `LARP_CARD_TIMES`
+/// set and not 0, `LARP_GPU_RANK` `1` (the ranking, with marks where the
+/// title's render phase or the kind of work changes) or `lists` (the
+/// ranking's figures with list starts and closes only: what the marks
+/// cost the card is the difference between the two).
+const M_TIMES: u8 = 1;
+const M_RANK: u8 = 2;
+const M_RANK_FINE: u8 = 4;
+/// `LARP_GPU_AB=reflex` with the ranking on: the Reflex sleep before the
+/// game tick alternates by the ranking's windows ([`ab_reflex_sleep_off`]).
+const M_AB_REFLEX: u8 = 8;
+/// `LARP_GPU_AB=copies` with the ranking on: the layer's copies ahead of a
+/// submission go to the copy queue in A windows and to the graphics queue
+/// in B windows ([`ab_copies_on_graphics`]).
+const M_AB_COPIES: u8 = 16;
+/// `LARP_GPU_AB=heap` with the ranking on: the heap buffer views pass's
+/// look runs ahead on its own thread in B windows (`crate::draw`,
+/// `LARP_HEAP_PASS_ASYNC`) and in the draw in A windows.
+const M_AB_HEAP: u8 = 32;
+const M_READ: u8 = 0x80;
+static MODE: AtomicU8 = AtomicU8::new(0);
+
+/// The switches ([`MODE`]); read at the first call. Off: one relaxed load.
+#[inline(always)]
+fn mode() -> u8 {
+    let m = MODE.load(Ordering::Relaxed);
+    if m & M_READ != 0 { m } else { read_mode() }
+}
+
+/// `LARP_GPU_RANK`'s word (trimmed): `1` the ranking, `lists` the ranking
+/// with list starts and closes only, anything else off.
+fn rank_word(value: Option<&std::ffi::OsStr>) -> u8 {
+    match value.and_then(|v| v.to_str()).map(str::trim) {
+        Some("1") => M_RANK | M_RANK_FINE,
+        Some("lists") => M_RANK,
+        _ => 0,
+    }
+}
+
+#[cold]
+#[inline(never)]
+fn read_mode() -> u8 {
+    let times = std::env::var("LARP_CARD_TIMES").is_ok_and(|value| !value.is_empty() && value != "0");
+    let mut m = M_READ | if times { M_TIMES } else { 0 } | rank_word(std::env::var_os(RANK_SWITCH).as_deref());
+    if m & M_RANK != 0 {
+        m |= ab_word(std::env::var_os(AB_SWITCH).as_deref());
+    }
+    MODE.store(m, Ordering::Relaxed);
+    static SAID: std::sync::Once = std::sync::Once::new();
+    SAID.call_once(|| {
+        if m & M_RANK != 0 {
+            tracing::info!(
+                fine = m & M_RANK_FINE != 0,
+                card_times = times,
+                "gpu ranking: on ({RANK_SWITCH}={}): timestamps at each host list's start and close{}, read when the \
+                 list's flight lands (nothing waits); a block every ~5 s{}",
+                if m & M_RANK_FINE != 0 { "1" } else { "lists" },
+                if m & M_RANK_FINE != 0 {
+                    ", where the title's render phase changes, and where the kind of work does (draws into another \
+                     set of targets, dispatches of another program, the layer's own work)"
+                } else {
+                    " only (no marks inside lists: compare the GPU busy figure with =1 for what the marks cost)"
+                },
+                if times { "; LARP_CARD_TIMES is on too: its 'between lists' figures are this block's" } else { "" },
+            );
+        }
+    });
+    m
+}
+
+/// The GPU ranking's A/B switch: `LARP_GPU_AB=reflex` alternates the
+/// Reflex sleep before the game tick window by window (the first window
+/// with it as the settings say, the next without, and so on), and the
+/// ranking's block says which window it was.
+pub(crate) const AB_SWITCH: &str = "LARP_GPU_AB";
+
+/// [`AB_SWITCH`]'s word (trimmed): `reflex`, `copies`, or nothing.
+fn ab_word(value: Option<&std::ffi::OsStr>) -> u8 {
+    match value.and_then(|v| v.to_str()).map(str::trim) {
+        Some("reflex") => M_AB_REFLEX,
+        Some("copies") => M_AB_COPIES,
+        Some("heap") => M_AB_HEAP,
+        _ => 0,
+    }
+}
+
+/// With `LARP_GPU_AB=copies`: `Some(true)` in a B window (the layer's
+/// copies ahead of a submission go to the graphics queue), `Some(false)`
+/// in an A window; `None` without that A/B. Off: one relaxed load.
+#[inline(always)]
+pub(crate) fn ab_copies_on_graphics() -> Option<bool> {
+    (mode() & M_AB_COPIES != 0).then(|| AB_B.load(Ordering::Relaxed))
+}
+
+/// With `LARP_GPU_AB=heap`: `Some(true)` in a B window (the heap pass's
+/// look runs ahead on its own thread), `Some(false)` in an A window; `None`
+/// without that A/B. Off: one relaxed load.
+#[inline(always)]
+pub(crate) fn ab_heap_async() -> Option<bool> {
+    (mode() & M_AB_HEAP != 0).then(|| AB_B.load(Ordering::Relaxed))
+}
+
+/// The window of the A/B that is running: false the first and every other
+/// window (A: as without the switch), true the ones between (B).
+static AB_B: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+/// With `LARP_GPU_AB=reflex`, in a B window: the Reflex sleep before the
+/// game tick is not taken (`crate::reflex::tick_begin`). Off: one relaxed
+/// load.
+#[inline(always)]
+pub(crate) fn ab_reflex_sleep_off() -> bool {
+    mode() & M_AB_REFLEX != 0 && AB_B.load(Ordering::Relaxed)
+}
+
+/// At the end of a ranking window: the A/B the window ran, for its block
+/// (`None`: no A/B), and the next window gets the other side.
+fn ab_window_ended() -> Option<&'static str> {
+    let m = mode();
+    if m & (M_AB_REFLEX | M_AB_COPIES | M_AB_HEAP) == 0 {
+        return None;
+    }
+    let was_b = AB_B.fetch_xor(true, Ordering::Relaxed);
+    Some(match (m & M_AB_REFLEX != 0, m & M_AB_HEAP != 0, was_b) {
+        (true, _, true) => "B: Reflex sleep before the game tick not called",
+        (true, _, false) => "A: Reflex sleep before the game tick called",
+        (false, true, true) => "B: the heap buffer views pass's look ahead on its own thread (LARP_HEAP_PASS_ASYNC)",
+        (false, true, false) => "A: the heap buffer views pass all in the draw",
+        (false, false, true) => "B: the layer's copies ahead of a submission on the graphics queue",
+        (false, false, false) => "A: the layer's copies ahead of a submission on the copy queue",
+    })
+}
+
+/// The A/B's word, for the block.
+fn ab_name() -> &'static str {
+    let m = mode();
+    if m & M_AB_REFLEX != 0 {
+        "reflex"
+    } else if m & M_AB_HEAP != 0 {
+        "heap"
+    } else {
+        "copies"
+    }
+}
+
 /// Whether the card's time is summed by what ran (`LARP_CARD_TIMES`
 /// set and not 0).
+#[inline(always)]
 pub(crate) fn times() -> bool {
-    static ON: OnceLock<bool> = OnceLock::new();
-    *ON.get_or_init(|| std::env::var("LARP_CARD_TIMES").is_ok_and(|value| !value.is_empty() && value != "0"))
+    mode() & M_TIMES != 0
+}
+
+/// The GPU ranking's switch.
+pub(crate) const RANK_SWITCH: &str = "LARP_GPU_RANK";
+
+/// Whether the GPU ranking is on (`LARP_GPU_RANK` `1` or `lists`).
+#[inline(always)]
+pub fn rank() -> bool {
+    mode() & M_RANK != 0
+}
+
+/// Whether landed lists are summed at all: the card's time by what ran or
+/// the ranking.
+#[inline(always)]
+fn summing() -> bool {
+    mode() & (M_TIMES | M_RANK) != 0
 }
 
 /// Whether lists take timestamps at all in this run.
 #[inline(always)]
 fn on() -> bool {
-    larp_tracy::ON || times()
+    larp_tracy::ON || summing()
+}
+
+/// Whether lists take marks where the kind of work changes ([`mark`]):
+/// for the profiler, the card's time by what ran, and the ranking's `1`.
+#[inline(always)]
+fn kind_marks() -> bool {
+    larp_tracy::ON || mode() & (M_TIMES | M_RANK_FINE) != 0
 }
 
 /// Whether a draw is marked by its pipeline and not by its targets.
@@ -142,7 +324,13 @@ pub(crate) fn draws_by_pipeline() -> bool {
 /// Marks a list keeps: one timestamp each and one at the close. By
 /// pipeline a list marks far more often than for the profiler's zones.
 fn limit() -> usize {
-    if times() { 4095 } else { 255 }
+    if times() {
+        4095
+    } else if rank() {
+        1023
+    } else {
+        255
+    }
 }
 
 /// Marks not taken since the last report because their list was full.
@@ -156,8 +344,14 @@ static FRAMES: AtomicU64 = AtomicU64::new(0);
 /// At each frame presented.
 #[inline(always)]
 pub(crate) fn frame() {
-    if times() {
+    let m = mode();
+    if m & M_TIMES != 0 {
         FRAMES.fetch_add(1, Ordering::Relaxed);
+    }
+    if m & M_RANK != 0 {
+        PRESENTS.fetch_add(1, Ordering::Relaxed);
+        TITLE_CALLS_IN_FRAME.store(0, Ordering::Relaxed);
+        rank_frame();
     }
 }
 
@@ -172,6 +366,39 @@ thread_local! {
 /// title's recording, which puts back what it got.
 pub fn title_records(what: Option<&'static str>) -> Option<&'static str> {
     SCOPE.replace(what)
+}
+
+/// [`title_records`] for the title's render phase `phase` entered on this
+/// thread: inside another phase the scope is the path of both
+/// (`outer > inner`, [`PATH_SEPARATOR`]), so the ranking has each phase's
+/// time with and without the phases inside it. Gives back what was said
+/// before, for [`title_records`] at the phase's end.
+pub fn title_phase(phase: Option<&'static str>) -> Option<&'static str> {
+    let before = SCOPE.get();
+    let now = match (before, phase) {
+        (Some(outer), Some(inner)) => Some(nested(outer, inner)),
+        (None, inner) => inner,
+        (outer, None) => outer,
+    };
+    if rank() {
+        PHASES_ENTERED.fetch_add(1, Ordering::Relaxed);
+    }
+    SCOPE.set(now);
+    before
+}
+
+/// Between the phases of a scope's path.
+pub(crate) const PATH_SEPARATOR: &str = " > ";
+
+/// The path of phase `inner` inside the scope `outer`, made once and kept
+/// (scopes are told apart by their text's address).
+fn nested(outer: &'static str, inner: &'static str) -> &'static str {
+    static PATHS: Mutex<Option<std::collections::HashMap<(usize, usize), &'static str>>> = Mutex::new(None);
+    let mut paths = PATHS.lock().unwrap_or_else(|e| e.into_inner());
+    paths
+        .get_or_insert_with(Default::default)
+        .entry((outer.as_ptr() as usize, inner.as_ptr() as usize))
+        .or_insert_with(|| Box::leak(format!("{outer}{PATH_SEPARATOR}{inner}").into_boxed_str()))
 }
 
 /// The timestamps of a list and where they are read.
@@ -191,7 +418,30 @@ struct Stamps {
 struct Mark {
     scope: Option<&'static str>,
     name: Cow<'static, str>,
+    /// The list's [`Work`] counts when the mark was taken (the ranking's).
+    work: [u32; WORK],
 }
+
+/// Title calls the ranking counts in each stretch ([`count`]).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum Work {
+    /// Draws and mesh dispatches.
+    Draw,
+    /// Compute dispatches.
+    Dispatch,
+    /// Indirect executions (each one call, whatever it runs).
+    Indirect,
+    /// Barrier calls (`ResourceBarrier`, `BarrierGroupsX`).
+    Barrier,
+    /// Copies and resolves.
+    Copy,
+}
+
+/// How many kinds of [`Work`].
+pub(crate) const WORK: usize = 5;
+
+/// [`Work`]'s names in the report, in its order.
+const WORK_NAMES: [&str; WORK] = ["draws", "dispatches", "indirect", "barriers", "copies"];
 
 #[derive(Default)]
 struct Marks {
@@ -207,6 +457,8 @@ struct Marks {
     /// The close measured its read-back ([`PROBE_EVERY`]): one more
     /// timestamp is behind those, taken after a read-back.
     probed: bool,
+    /// The list's [`Work`] counts at the close.
+    work_end: [u32; WORK],
 }
 
 // SAFETY: the pointer is into a mapped buffer the struct owns.
@@ -217,6 +469,12 @@ unsafe impl Send for Marks {}
 pub(crate) struct OnList {
     /// What the last mark was for (0: none since the reset).
     key: AtomicU64,
+    /// The scope of the last mark (its text's address; 0: none), for
+    /// [`phase_edge`].
+    scope: AtomicUsize,
+    /// The title's calls of each [`Work`] recorded since the reset
+    /// ([`count`]), with the ranking on.
+    work: [AtomicU32; WORK],
     marks: Mutex<Marks>,
 }
 
@@ -231,9 +489,85 @@ impl OnList {
             return;
         }
         self.key.store(0, Ordering::Relaxed);
+        self.scope.store(0, Ordering::Relaxed);
+        for w in &self.work {
+            w.store(0, Ordering::Relaxed);
+        }
         let mut m = self.marks();
         m.marks.clear();
         (m.on, m.closed, m.probed) = (false, 0, false);
+    }
+
+    /// The [`Work`] counts now.
+    fn work_now(&self) -> [u32; WORK] {
+        std::array::from_fn(|i| self.work[i].load(Ordering::Relaxed))
+    }
+}
+
+/// With the ranking on: a title call of kind `what` recorded into `list`
+/// was recorded (called as the call returns, so the mark the call itself
+/// took is before it and the call is in the stretch it began).
+#[inline]
+pub(crate) fn count(list: &HostList, what: Work) {
+    list.zones.work[what as usize].fetch_add(1, Ordering::Relaxed);
+}
+
+/// The name of the stretch a barrier, copy or clear begins under a render
+/// phase the list's last mark was not under ([`phase_edge`]).
+pub(crate) const PHASE_EDGE: &str = "the phase's barriers, copies and clears before its first draw or dispatch";
+
+/// With the ranking's `1`: before a barrier, copy or clear recorded into
+/// `list`, a mark if the title's render phase on this thread is not the
+/// one the list's last mark was under, so that work goes to its phase and
+/// not to the stretch before. (Draws and dispatches take theirs in
+/// [`mark`].)
+#[inline]
+pub(crate) fn phase_edge(list: &HostList) {
+    if mode() & M_RANK_FINE == 0 {
+        return;
+    }
+    let scope = SCOPE.get();
+    if list.zones.scope.load(Ordering::Relaxed) != scope.map_or(0, |s| s.as_ptr() as usize) {
+        mark_any(list, PHASE_EDGE.as_ptr() as u64, || Cow::Borrowed(PHASE_EDGE));
+    }
+}
+
+/// With the ranking on: the title recorded a PIX event or marker, on a
+/// command list (`queue` false) or a queue. Counted for the report: the
+/// title's passes are named by its render phases, and the count says
+/// whether it names any by events too.
+/// With the GPU ranking on: the title's frame threads reached place `ev`
+/// ([`cpupath`]: the CPU's path through a frame, for the ranking's block).
+/// Off: one relaxed load.
+#[inline]
+pub fn cpu_path(ev: CpuEv) {
+    if rank() {
+        cpupath::at(ev);
+    }
+}
+
+/// With the GPU ranking on: a render phase begins on this thread
+/// (`hooks::phase_invoke`), for its CPU time. Off: one relaxed load.
+#[inline]
+pub fn phase_cpu_enter() {
+    if rank() {
+        cpupath::phase_enter();
+    }
+}
+
+/// With the GPU ranking on: the render phase named `name` that
+/// [`phase_cpu_enter`] began on this thread ends. Off: one relaxed load.
+#[inline]
+pub fn phase_cpu_exit(name: Option<&'static str>) {
+    if rank() {
+        cpupath::phase_exit(name);
+    }
+}
+
+#[inline]
+pub(crate) fn title_event(queue: bool) {
+    if rank() {
+        TITLE_EVENTS[usize::from(queue)].fetch_add(1, Ordering::Relaxed);
     }
 }
 
@@ -284,9 +618,15 @@ fn stamps(count: u32) -> Option<Stamps> {
 /// phase of the title's.
 #[inline(always)]
 pub(crate) fn mark(list: &HostList, what: u64, name: impl FnOnce() -> Cow<'static, str>) {
-    if !on() {
+    if !kind_marks() {
         return;
     }
+    mark_any(list, what, name);
+}
+
+/// [`mark`] whatever marks the run takes.
+#[inline(always)]
+fn mark_any(list: &HostList, what: u64, name: impl FnOnce() -> Cow<'static, str>) {
     let scope = SCOPE.get();
     let key = (what ^ scope.map_or(0, |s| (s.as_ptr() as u64).rotate_left(32))) | 1;
     if list.zones.key.load(Ordering::Relaxed) != key {
@@ -294,10 +634,14 @@ pub(crate) fn mark(list: &HostList, what: u64, name: impl FnOnce() -> Cow<'stati
     }
 }
 
-/// [`mark`] for work of the layer's own, by its name.
+/// [`mark`] for work of the layer's own, by its name; also with the
+/// ranking's `lists` (the list's start is one).
 #[inline(always)]
 pub(crate) fn own(list: &HostList, name: &'static str) {
-    mark(list, name.as_ptr() as u64, || Cow::Borrowed(name));
+    if !on() {
+        return;
+    }
+    mark_any(list, name.as_ptr() as u64, || Cow::Borrowed(name));
 }
 
 /// A mark of `zones`, the marks of `list`, open.
@@ -308,10 +652,12 @@ fn marked(
     scope: Option<&'static str>,
     name: Cow<'static, str>,
 ) {
+    let started = rank().then(std::time::Instant::now);
     zones.key.store(key, Ordering::Relaxed);
+    zones.scope.store(scope.map_or(0, |s| s.as_ptr() as usize), Ordering::Relaxed);
     let mut m = zones.marks();
     if m.marks.is_empty() {
-        m.on = times() || larp_tracy::connected();
+        m.on = summing() || larp_tracy::connected();
         if m.on && m.stamps.is_none() {
             m.stamps = stamps(limit() as u32 + 2);
             m.on = m.stamps.is_some();
@@ -329,7 +675,12 @@ fn marked(
         // SAFETY: an open list and its own heap.
         unsafe { list.EndQuery(&stamps.heap, D3D12_QUERY_TYPE_TIMESTAMP, at) };
     }
-    m.marks.push(Mark { scope, name });
+    m.marks.push(Mark { scope, name, work: zones.work_now() });
+    if let Some(started) = started {
+        drop(m);
+        RANK_OWN[OWN_STAMPS].fetch_add(1, Ordering::Relaxed);
+        RANK_OWN[OWN_RECORD_NS].fetch_add(started.elapsed().as_nanos() as u64, Ordering::Relaxed);
+    }
 }
 
 /// At the close of `list`, behind everything recorded into it: the last
@@ -343,18 +694,20 @@ pub(crate) fn close(list: &HostList) {
 
 /// [`close`] of `list`, whose marks are `zones`.
 fn close_on(list: &ID3D12GraphicsCommandList, zones: &OnList) {
+    let started = rank().then(std::time::Instant::now);
     let mut m = zones.marks();
     let count = m.marks.len() as u32;
     if !m.on || count == 0 {
         return;
     }
+    m.work_end = zones.work_now();
     let Some(stamps) = &m.stamps else {
         return;
     };
     // One close in so many measures what the read-back takes: the same
     // read-back first, into the buffer's second half, and a timestamp
     // behind it. The read-back that counts then takes that timestamp too.
-    let probed = times() && PROBES.fetch_add(1, Ordering::Relaxed) % PROBE_EVERY == 0;
+    let probed = summing() && PROBES.fetch_add(1, Ordering::Relaxed) % PROBE_EVERY == 0;
     // SAFETY: an open list, its own heap and read-back buffer.
     unsafe {
         list.EndQuery(&stamps.heap, D3D12_QUERY_TYPE_TIMESTAMP, count);
@@ -366,6 +719,12 @@ fn close_on(list: &ID3D12GraphicsCommandList, zones: &OnList) {
         list.ResolveQueryData(&stamps.heap, D3D12_QUERY_TYPE_TIMESTAMP, 0, count + 1 + u32::from(probed), &stamps.back, 0);
     }
     (m.closed, m.probed) = (count as usize + 1, probed);
+    if let Some(started) = started {
+        drop(m);
+        RANK_OWN[OWN_CLOSED].fetch_add(1, Ordering::Relaxed);
+        RANK_OWN[OWN_STAMPS].fetch_add(1 + u64::from(probed), Ordering::Relaxed);
+        RANK_OWN[OWN_RECORD_NS].fetch_add(started.elapsed().as_nanos() as u64, Ordering::Relaxed);
+    }
 }
 
 /// A list's read-back of its timestamps is on the card behind its last
@@ -416,7 +775,7 @@ static SPARE: Mutex<Vec<Layer>> = Mutex::new(Vec::new());
 /// goes to the graphics queue at once, ahead of the submission's lists;
 /// else it runs among them. [`layer_close`] takes its last.
 pub(crate) fn layer(list: &ID3D12GraphicsCommandList, ahead: bool, name: &'static str) {
-    if !on() || !(times() || larp_tracy::connected()) {
+    if !on() || !(summing() || larp_tracy::connected()) {
         return;
     }
     let spare = SPARE.lock().unwrap_or_else(|e| e.into_inner()).pop();
@@ -451,7 +810,7 @@ pub(crate) fn layer_close(list: &ID3D12GraphicsCommandList) {
             close_on(list, &layer.zones);
             // (A send ahead goes to its queue right after its close.)
             if layer.ahead
-                && times()
+                && summing()
                 && let Some(host) = crate::host::host()
             {
                 layer.sent = Sending::now(host, crate::queues::GRAPHICS);
@@ -572,7 +931,7 @@ static WAITS: [AtomicU8; 2] = [const { AtomicU8::new(0) }; 2];
 /// Host queue `queue` was told to make the wait `what` (a `WAIT_`): the
 /// next submission sent to it stands behind it. With the sums on only.
 pub(crate) fn behind(queue: usize, what: u8) {
-    if times() {
+    if summing() {
         WAITS[queue].fetch_or(what, Ordering::Relaxed);
     }
 }
@@ -593,36 +952,97 @@ fn behind_name(behind: u8) -> &'static str {
 /// number of its own (0: none taken); what the queue's clock read before
 /// the call that sent its first lists (0: not read); and the waits put on
 /// the queue ahead of them (`WAIT_` bits).
+///
+/// With the ranking also: what the queue's clock read when the title
+/// called the queue's `ExecuteCommandLists` the submission comes from (0:
+/// not read, a submission of the layer's own or one released later by
+/// another call, [`title_submits`]), and the frames presented before it
+/// was sent ([`PRESENTS`]), which tells a frame's first submission.
 #[derive(Clone, Copy, Default)]
 pub(crate) struct Sending {
     submission: u64,
     clock: u64,
     behind: u8,
+    title: u64,
+    frame: u64,
+    /// Which of the frame's title calls of `ExecuteCommandLists` it comes
+    /// from (0: the first after a present; [`NTH_UNTOLD`]: not read).
+    nth: u8,
 }
+
+/// [`Sending::nth`] of a submission no title call was read for.
+const NTH_UNTOLD: u8 = u8::MAX;
+
+/// Places in the frame the idle time is told by ([`Gaps::by_nth`]): the
+/// title's first calls one by one, the rest together.
+pub(crate) const NTH_PLACES: usize = 12;
 
 impl Sending {
     /// A submission about to go to host queue `queue`.
     fn now(host: &crate::host::Host, queue: usize) -> Self {
         static SUBMISSIONS: AtomicU64 = AtomicU64::new(0);
+        let title = TITLE_CALL.get();
+        let told = title.0 == queue && title.1 != 0;
         Sending {
             submission: SUBMISSIONS.fetch_add(1, Ordering::Relaxed) + 1,
             clock: host.queue_clock(queue).map_or(0, |(now, _)| now),
             behind: WAITS[queue].swap(0, Ordering::Relaxed),
+            title: if told { title.1 } else { 0 },
+            frame: PRESENTS.load(Ordering::Relaxed),
+            nth: if told { title.2 } else { NTH_UNTOLD },
         }
     }
 }
 
+/// Frames presented so far, with the ranking on ([`frame`]).
+static PRESENTS: AtomicU64 = AtomicU64::new(0);
+
+/// The title's calls of `ExecuteCommandLists` since the last present, with
+/// the sums or the ranking on ([`title_submits`]).
+static TITLE_CALLS_IN_FRAME: AtomicU64 = AtomicU64::new(0);
+
 thread_local! {
     /// How the submission this thread prepares was sent, from its first
     /// lists' send on.
-    static SENT: Cell<Sending> = const { Cell::new(Sending { submission: 0, clock: 0, behind: 0 }) };
+    static SENT: Cell<Sending> =
+        const { Cell::new(Sending { submission: 0, clock: 0, behind: 0, title: 0, frame: 0, nth: NTH_UNTOLD }) };
+    /// While the title's `ExecuteCommandLists` runs on this thread: the
+    /// host queue it goes to and what that queue's clock read at the call
+    /// ([`title_submits`]; 0: none).
+    static TITLE_CALL: Cell<(usize, u64, u8)> = const { Cell::new((0, 0, 0)) };
+}
+
+/// Clears [`TITLE_CALL`] when the title's call returns.
+pub(crate) struct TitleCall(());
+
+impl Drop for TitleCall {
+    fn drop(&mut self) {
+        TITLE_CALL.set((0, 0, 0));
+    }
+}
+
+/// At the title's `ExecuteCommandLists` on a queue whose lists go to host
+/// queue `queue`, with the sums or the ranking on (off: one relaxed load):
+/// the queue's clock now, which the host submissions it makes on this
+/// thread carry ([`Sending`]), until the guard goes. The time a queue
+/// stood idle before such a submission is told apart by it: before the
+/// title asked, and from then until the layer sent it ([`between`]).
+#[inline]
+pub(crate) fn title_submits(queue: usize) -> Option<TitleCall> {
+    if !summing() {
+        return None;
+    }
+    let clock = crate::host::host_if_initialized().and_then(|h| h.queue_clock(queue)).map_or(0, |(now, _)| now);
+    let nth = TITLE_CALLS_IN_FRAME.fetch_add(1, Ordering::Relaxed).min(NTH_PLACES as u64 - 1) as u8;
+    TITLE_CALL.set((queue, clock, nth));
+    Some(TitleCall(()))
 }
 
 /// Before lists of the submission this thread prepares go to host queue
 /// `queue`: noted at the first of them, for the time between lists
 /// ([`between`]). With the sums on only.
 pub(crate) fn sending(host: &crate::host::Host, queue: usize) {
-    if !times() {
+    if !summing() {
         return;
     }
     if SENT.get().submission == 0 {
@@ -750,8 +1170,17 @@ fn landed_on(queue: usize, zones: &OnList, sent: Sending) {
     // SAFETY: the mapped buffer the list's run copied `closed` timestamps
     // into; the run is over.
     let t = unsafe { std::slice::from_raw_parts(stamps.at, m.closed + usize::from(m.probed)) };
-    if times() {
-        sum(queue, &m.marks, t);
+    let mode = mode();
+    if mode & (M_TIMES | M_RANK) != 0 {
+        if mode & M_TIMES != 0 {
+            sum(queue, &m.marks, t);
+        }
+        if mode & M_RANK != 0 {
+            let started = std::time::Instant::now();
+            rank_sum(queue, &m.marks, m.work_end, t);
+            RANK_OWN[OWN_LANDED].fetch_add(1, Ordering::Relaxed);
+            RANK_OWN[OWN_LAND_NS].fetch_add(started.elapsed().as_nanos() as u64, Ordering::Relaxed);
+        }
         // The list's end: its close, or behind the read-back a close that
         // measured it took first, so that the time to the next list holds
         // one read-back as any list's does.
@@ -840,11 +1269,15 @@ struct Spans {
     reach: u64,
     last: Cow<'static, str>,
     submission: u64,
+    /// The frames presented before the submission of the list that reached
+    /// furthest was sent ([`Sending`]).
+    frame: u64,
 }
 
 /// [`Spans`] per host queue.
-static SPANS: [Mutex<Spans>; 2] =
-    [const { Mutex::new(Spans { spans: Vec::new(), reach: 0, last: Cow::Borrowed(""), submission: 0 }) }; 2];
+static SPANS: [Mutex<Spans>; 2] = [const {
+    Mutex::new(Spans { spans: Vec::new(), reach: 0, last: Cow::Borrowed(""), submission: 0, frame: 0 })
+}; 2];
 
 /// The time on a host queue that no landed list's timestamps cover
 /// ([`between`]).
@@ -869,6 +1302,22 @@ struct Gaps {
     sent_lead: [Sum; 8],
     /// Before a submission's first list, when it was sent not read.
     unknown: Sum,
+    /// Of `unsent` (the ranking's): until the title called the queue's
+    /// `ExecuteCommandLists` the submission comes from, and from then until
+    /// the layer sent it; and where that call was not read (the layer's own
+    /// sends, parts released by a later call).
+    unsent_title: Sum,
+    unsent_layer: Sum,
+    unsent_untold: Sum,
+    /// Of `unsent`: before the first submission sent after a present (the
+    /// time between frames), and its two parts as above.
+    frame_start: Sum,
+    frame_start_title: Sum,
+    frame_start_layer: Sum,
+    /// Of `unsent` with the title's call read: by which of the frame's
+    /// calls the submission came from ([`Sending::nth`]), each as before
+    /// the call and after it.
+    by_nth: [(Sum, Sum); NTH_PLACES],
     /// `inside` and `sent`, by the last kind of work before the stretch.
     after: std::collections::HashMap<String, Sum>,
 }
@@ -895,12 +1344,15 @@ const SENT_LATE_MS: u64 = 1;
 /// sending thread before the call that sends, so what the host's own
 /// queueing of the call takes counts as time the queue had the list.
 /// `late`: [`SENT_LATE_MS`] in the queue's ticks.
-fn between(queue: usize, late: u64) -> Gaps {
+fn between(queue: usize, late: u64, mut lists: Option<&mut Vec<(u64, u64)>>) -> Gaps {
     let mut spans = SPANS[queue].lock().unwrap_or_else(|e| e.into_inner());
     let mut landed = std::mem::take(&mut spans.spans);
     landed.sort_unstable_by_key(|s| s.start);
     let mut gaps = Gaps::default();
     for s in landed {
+        if let Some(lists) = lists.as_deref_mut() {
+            lists.push((s.start, s.end));
+        }
         if spans.reach != 0 && s.start > spans.reach {
             let gap = s.start - spans.reach;
             gaps.all.add(gap);
@@ -913,6 +1365,23 @@ fn between(queue: usize, late: u64) -> Gaps {
             } else {
                 let cut = s.sent.clock.clamp(spans.reach, s.start);
                 gaps.unsent.add(cut - spans.reach);
+                let (title, layer) = unsent_parts(spans.reach, s.sent.title, cut);
+                if s.sent.title == 0 {
+                    gaps.unsent_untold.add(cut - spans.reach);
+                } else {
+                    gaps.unsent_title.add(title);
+                    gaps.unsent_layer.add(layer);
+                    let place = &mut gaps.by_nth[usize::from(s.sent.nth).min(NTH_PLACES - 1)];
+                    place.0.add(title);
+                    place.1.add(layer);
+                }
+                if s.sent.frame != spans.frame {
+                    gaps.frame_start.add(cut - spans.reach);
+                    if s.sent.title != 0 {
+                        gaps.frame_start_title.add(title);
+                        gaps.frame_start_layer.add(layer);
+                    }
+                }
                 gaps.sent.add(s.start - cut);
                 let behind = usize::from(s.sent.behind & 7);
                 gaps.sent_behind[behind].add(s.start - cut);
@@ -931,10 +1400,21 @@ fn between(queue: usize, late: u64) -> Gaps {
             }
         }
         if s.end >= spans.reach {
-            (spans.reach, spans.last, spans.submission) = (s.end, s.last, s.sent.submission);
+            (spans.reach, spans.last, spans.submission, spans.frame) = (s.end, s.last, s.sent.submission, s.sent.frame);
         }
     }
     gaps
+}
+
+/// The time a queue stood with nothing to run, from `reach` (the end of
+/// the list ahead) to `sent` (the layer's send of the next submission, at
+/// or after `reach`), in two parts at `title` (what the clock read when the
+/// title asked for that submission): before the title asked, and from then
+/// until the layer sent it. A title call before `reach` leaves all to the
+/// layer, one after `sent` all to the title.
+fn unsent_parts(reach: u64, title: u64, sent: u64) -> (u64, u64) {
+    let asked = title.clamp(reach, sent.max(reach));
+    (asked - reach, sent.max(reach) - asked)
 }
 
 /// With `LARP_CARD_TIMES`, behind the frame line: the card's time since
@@ -949,6 +1429,9 @@ fn between(queue: usize, late: u64) -> Gaps {
 /// summed over all pipelines by the program of their last stage, the
 /// heaviest thirty.
 pub(crate) fn report() {
+    if rank() {
+        rank_report();
+    }
     if !times() {
         return;
     }
@@ -965,7 +1448,7 @@ pub(crate) fn report() {
             .and_then(|h| h.queue_clock(queue))
             .map(|(_, hz)| hz)
             .filter(|&hz| hz != 0);
-        let gaps = between(queue, hz.map_or(0, |hz| hz * SENT_LATE_MS / 1000));
+        let gaps = between(queue, hz.map_or(0, |hz| hz * SENT_LATE_MS / 1000), None);
         let Some(sums) = SUMS[queue].lock().unwrap_or_else(|e| e.into_inner()).take() else {
             continue;
         };
@@ -1302,4 +1785,16 @@ mod owner_landed_tests {
             assert!(summed(name).is_none(), "{name}");
         }
     }
+}
+
+/// The title's render phase recorded on this thread now (`crate::barrierrank`).
+pub(crate) fn scope_now() -> Option<&'static str> {
+    SCOPE.get()
+}
+
+/// The title's work counted in `list` since its reset, all kinds summed
+/// (`crate::barrierrank`: whether a barrier call follows another with no
+/// work between).
+pub(crate) fn list_work_sum(list: &HostList) -> u32 {
+    list.zones.work_now().iter().sum()
 }

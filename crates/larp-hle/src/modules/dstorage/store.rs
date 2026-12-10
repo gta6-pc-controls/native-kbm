@@ -42,7 +42,7 @@ use super::{BCPACK, MEMORY_SOURCE, Request, ZLIB};
 /// as well and the two compared.
 pub(crate) fn check() -> bool {
     static CHECK: OnceLock<bool> = OnceLock::new();
-    cfg!(feature = "diagnostics")
+    cfg!(feature = "probes")
         && *CHECK.get_or_init(|| std::env::var_os("LARP_DSTORAGE_CACHE_CHECK").is_some_and(|v| v == "1"))
 }
 
@@ -787,7 +787,7 @@ impl Wanted<'_> {
 }
 
 /// The store's line of the diagnostics report.
-#[cfg(feature = "diagnostics")]
+#[cfg(feature = "probes")]
 pub(crate) fn report() {
     let take = |a: &AtomicU64| a.swap(0, Relaxed);
     let state = match STATE.load(Acquire) {

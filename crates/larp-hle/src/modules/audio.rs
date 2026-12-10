@@ -28,7 +28,7 @@ use super::xgameruntime::{HRESULT, S_OK};
 use crate::{HleModule, hle_export};
 
 /// Measures how long `Sleep(1)` takes in diagnostics builds (1 ms vs 15.6 ms).
-#[cfg(feature = "diagnostics")]
+#[cfg(feature = "probes")]
 pub fn timing_probe() {
     if !tracing::enabled!(tracing::Level::TRACE) {
         return;
@@ -847,7 +847,7 @@ impl Xma {
             words = ?words.0[..10].iter().map(|w| format!("{w:08x}")).collect::<Vec<_>>(),
             "XMA voice enabled"
         );
-        #[cfg(feature = "diagnostics")]
+        #[cfg(feature = "probes")]
         dump_input(index, words);
         // Going on from the context before it, if that one kept its carry.
         let channels = words.channels();
@@ -1152,7 +1152,7 @@ fn decode(context: &mut DecoderContext<'_>, voice: &mut Voice) -> bool {
 /// `LARP_XMA_DUMP=<dir>`: saves the context words (`<n>-<index>.ctx`)
 /// and input buffer 0 (`.xma`) of the first 32 voices enabled, to test
 /// the decoder on a title's streams outside the title.
-#[cfg(feature = "diagnostics")]
+#[cfg(feature = "probes")]
 fn dump_input(index: u32, context: ContextWords) {
     static COUNT: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
     let Some(dir) = std::env::var_os("LARP_XMA_DUMP") else {
@@ -1174,7 +1174,7 @@ fn dump_input(index: u32, context: ContextWords) {
 }
 
 /// The ms of `LARP_VOICE_LOG=<ms>`, shared with the Opus decoder's log.
-#[cfg(feature = "diagnostics")]
+#[cfg(feature = "probes")]
 pub(crate) fn voice_log_ms() -> Option<u128> {
     static MS: OnceLock<Option<u128>> = OnceLock::new();
     *MS.get_or_init(|| {
@@ -1189,7 +1189,7 @@ pub(crate) fn voice_log_ms() -> Option<u128> {
 /// samples per channel decoded into its ring and taken from it by the title
 /// since it was enabled. A voice heard while these stand still would hold a
 /// lip sync clip that follows its play position.
-#[cfg(feature = "diagnostics")]
+#[cfg(feature = "probes")]
 fn voice_log(xma: &Xma) {
     static LAST: Mutex<Option<Instant>> = Mutex::new(None);
     let Some(ms) = voice_log_ms() else {
@@ -1261,7 +1261,7 @@ fn wake_decoder() {
                 let mut busy = Vec::new();
                 loop {
                     DIRTY.store(false, Ordering::SeqCst);
-                    #[cfg(feature = "diagnostics")]
+                    #[cfg(feature = "probes")]
                     voice_log(&xma());
                     xma().pump(&mut busy);
                     if DIRTY.load(Ordering::Acquire) {
@@ -1778,7 +1778,7 @@ mod tests {
             let mut busy = Vec::new();
             for _ in 0..1000 {
                 decoder.pump(&mut busy);
-                #[cfg(feature = "diagnostics")]
+                #[cfg(feature = "probes")]
                 voice_log(&decoder);
                 std::thread::yield_now();
             }

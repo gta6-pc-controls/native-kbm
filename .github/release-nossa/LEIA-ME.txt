@@ -1,0 +1,27 @@
+larp (fork) {{TAG}}: native keyboard and mouse / teclado e mouse nativos
+NOT an official LarpCity build. Official builds: https://github.com/larpcity/larp/releases
+Commit {{COMMIT}} · larp.exe SHA-256 {{EXE_SHA256}}
+
+EN
+1. Install the official LarpCity v1.3.1-rc.3 FULL package and set it up
+   as usual (configure.cmd, nv-profile).
+2. Keep the official Larp\bin\larp.exe (rename it larp-official.exe) to go back.
+3. Extract this zip into the folder that CONTAINS Larp (no Larp\Larp): it puts bin\larp.exe,
+   this file, nossa.example.ini and LICENSE-nossa.txt into Larp\.
+4. Start series-x.cmd / series-s.cmd as usual. Native keyboard and mouse are on; no .bat.
+5. 144 fps: copy nossa.example.ini to nossa.ini and uncomment LARP_FRAME_RATE = 144.
+Back: put the official larp.exe back in Larp\bin\.
+No game files are in this zip. Source (GPL-3.0-or-later): the commit above on
+https://github.com/nicolasferreiraxn/larp
+
+PT-BR
+1. Instale o pacote oficial LarpCity v1.3.1-rc.3 FULL como de costume
+   (configure.cmd, nv-profile).
+2. Guarde o Larp\bin\larp.exe oficial (renomeie para larp-official.exe) para voltar.
+3. Extraia este zip na pasta que CONTÉM a Larp (sem ficar Larp\Larp): ele põe bin\larp.exe,
+   este arquivo, nossa.example.ini e LICENSE-nossa.txt dentro da Larp\.
+4. Abra series-x.cmd / series-s.cmd como sempre. Teclado e mouse nativos já vêm ligados; sem .bat.
+5. 144 fps: copie nossa.example.ini para nossa.ini e tire o ";" de LARP_FRAME_RATE = 144.
+Voltar: ponha o larp.exe oficial de volta em Larp\bin\.
+Este zip não tem arquivos do jogo. Código-fonte (GPL-3.0-or-later): o commit acima em
+https://github.com/nicolasferreiraxn/larp

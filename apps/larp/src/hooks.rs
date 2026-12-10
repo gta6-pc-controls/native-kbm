@@ -58,6 +58,62 @@ unsafe extern "C" fn audio_output_mode(regs: *mut larp_loader::callhook::Regs) {
     }
 }
 
+/// The title's code a frame rate above 60 relies on (`LARP_FRAME_RATE`,
+/// `larp_gpu::frame`), build 1.0.2.1, offsets in the image with their exact
+/// bytes (RIP-relative operands included, so the check is per build):
+/// - `0x224359a`: the frame time is made from the cap (`+0x660`), clamped
+///   at 1000;
+/// - `0x22435d9`: the game clock's least step is 1/cap;
+/// - `0x2241fdb`: that rate is the same field;
+/// - `0x222605a`: the clock reads the least step (it takes real time);
+/// - `0x247ab78`, `0x247ab95`: the device interval is read from a table;
+/// - `0x61ece60`: the table, intervals of a 60 Hz and a 120 Hz display.
+const FRAME_RATE_SITES: &[(usize, &[u8])] = &[
+    (0x224_359a, &[0x8b, 0x86, 0x10, 0x02, 0x00, 0x00, 0xba, 0xe8, 0x03, 0x00, 0x00]),
+    (
+        0x224_35d9,
+        &[
+            0xe8, 0xf2, 0xe9, 0xff, 0xff, 0xc5, 0xfa, 0x10, 0x0d, 0xf2, 0x38, 0xd8, 0x03, 0xc5, 0xf2, 0x5e, 0xc0, 0xc5,
+            0xfa, 0x11, 0x05, 0x52, 0x62, 0x60, 0x04,
+        ],
+    ),
+    (
+        0x224_1fdb,
+        &[
+            0x83, 0xb8, 0x10, 0x02, 0x00, 0x00, 0x00, 0x74, 0x12, 0xe8, 0xc7, 0xa1, 0xe0, 0x02, 0x8b, 0x80, 0x10, 0x02,
+            0x00, 0x00,
+        ],
+    ),
+    (0x222_605a, &[0xc5, 0xfa, 0x10, 0x25, 0xe2, 0x37, 0x62, 0x04]),
+    (0x247_ab78, &[0x48, 0x8d, 0x15, 0xe1, 0x22, 0xd7, 0x03]),
+    (0x247_ab95, &[0x44, 0x8b, 0x04, 0x88]),
+    (
+        0x61e_ce60,
+        &[
+            0x1b, 0x41, 0x00, 0x00, 0x1b, 0x41, 0x00, 0x00, 0x35, 0x82, 0x00, 0x00, 0x50, 0xc3, 0x00, 0x00, 0x6b, 0x04,
+            0x01, 0x00, 0x8d, 0x20, 0x00, 0x00, 0x8d, 0x20, 0x00, 0x00, 0x1b, 0x41, 0x00, 0x00, 0xa8, 0x61, 0x00, 0x00,
+            0x35, 0x82, 0x00, 0x00,
+        ],
+    ),
+];
+
+/// Lets a `LARP_FRAME_RATE` above 60 replace the title's frame interval
+/// (`larp_gpu::frame::allow_rate_override`) only on build 1.0.2.1 and only
+/// when every site the override relies on has its bytes. Reads only.
+pub fn frame_rate_check(blake3_hex: &str, base: usize) {
+    let ok = blake3_hex == RETAIL_BUILD
+        && FRAME_RATE_SITES.iter().all(|&(rva, want)| {
+            // SAFETY: the image of build 1.0.2.1 (its hash), mapped at
+            // `base`; a read of its code and data.
+            let have = unsafe { std::slice::from_raw_parts((base + rva) as *const u8, want.len()) };
+            if have != want {
+                tracing::warn!("frame rate: title+{rva:#x} is {have:02x?}, expected {want:02x?}");
+            }
+            have == want
+        });
+    larp_gpu::frame::allow_rate_override(ok);
+}
+
 /// Points the early return of the title's audio mix, taken when it has no
 /// output stream, at the function's own exit that gives the stream
 /// manager's lock back, and says when the title runs without an output
@@ -1207,25 +1263,39 @@ extern "system" fn phase_invoke(phase: usize) -> u64 {
     let original: extern "system" fn(usize) -> u64 = unsafe { std::mem::transmute(PHASE_INVOKE.load(Ordering::Acquire)) };
     // SAFETY: the title's record of the phase, which it is about to read.
     let id = unsafe { ((phase + PHASE_ID.load(Ordering::Relaxed)) as *const u32).read_unaligned() };
+    // The ablation's switches (`larp_hle::ablation`, off by default): a
+    // phase not called (both callers of the invoke ignore its result), or
+    // called with its card work dropped until it returns.
+    let Some(_ablation) = larp_hle::ablation::enter(id) else {
+        return 0;
+    };
     let names = PHASE_NAMES.get().and_then(|names| names.get(id as usize)).copied();
     let _zone = larp_tracy::Zone::named(names.map_or("title records a phase", |n| n.1));
-    let before = larp_hle::cardzones::title_records(names.map(|n| n.0));
+    let before = larp_hle::cardzones::title_phase(names.map(|n| n.0));
+    // The GPU ranking's CPU time of each phase (`larp_gpu::cardzones`).
+    larp_hle::cardzones::phase_cpu_enter();
     let result = original(phase);
+    larp_hle::cardzones::phase_cpu_exit(names.map(|n| n.0));
     larp_hle::cardzones::title_records(before);
     result
 }
 
-/// In a build that is a profiler's client: detours the title's call of a
-/// render phase in the image at `base`, if it is a build we have it for,
-/// so the zones of the card's time are grouped by the phase whose work
-/// they are. Call before the title runs.
+/// In a build that is a profiler's client, or with the GPU ranking on
+/// (`LARP_GPU_RANK`, `larp_hle::cardzones::rank`): detours the title's call
+/// of a render phase in the image at `base`, if it is a build we have it
+/// for, so the zones of the card's time (and the ranking's rows) are
+/// grouped by the phase whose work they are. Call before the title runs.
 pub fn render_phases(blake3_hex: &str, base: usize) {
-    if !larp_tracy::ON {
+    let phases = larp_game::hooks::hooks(blake3_hex).and_then(|h| h.render_phases);
+    // The ablation's switches (`LARP_SKIP_PHASES`, `LARP_SKIP_CYCLE`, ...)
+    // need the hook too.
+    let ablation = larp_hle::ablation::init(phases.map_or(&[], |p| p.names));
+    if !larp_tracy::ON && !larp_hle::cardzones::rank() && !ablation {
         return;
     }
     const WITHOUT: &str = "the zones of the card's time are not grouped by the title's phases";
-    let Some(phases) = larp_game::hooks::hooks(blake3_hex).and_then(|h| h.render_phases) else {
-        tracing::warn!("hook: none for this build (render phases): {WITHOUT}");
+    let Some(phases) = phases else {
+        tracing::warn!("hook: none for this build (render phases): {WITHOUT}{}", if ablation { "; no phase is skipped" } else { "" });
         return;
     };
     PHASE_ID.store(phases.id, Ordering::Relaxed);
@@ -1245,7 +1315,7 @@ pub fn render_phases(blake3_hex: &str, base: usize) {
     // SAFETY: the table is for this exact image (its hash), mapped at
     // `base`, and no title code runs yet.
     match unsafe { larp_loader::detour(base + f.rva, f.entry, f.rip_relative, phase_invoke as *const () as usize, &PHASE_INVOKE) } {
-        Ok(()) => tracing::debug!("hook: frame_render_phase_invoke at title+{:#x} (render phases)", f.rva),
+        Ok(()) => tracing::info!("hook: frame_render_phase_invoke at title+{:#x} (render phases)", f.rva),
         Err(e) => tracing::warn!("hook: frame_render_phase_invoke at title+{:#x} not placed: {e}; {WITHOUT} (render phases)", f.rva),
     }
 }
@@ -1295,6 +1365,8 @@ static INGAME_TICK: AtomicUsize = AtomicUsize::new(0);
 extern "system" fn ingame_ticking(state: usize) -> usize {
     // SAFETY: the function as it was; its caller passes the state alone.
     let original: extern "system" fn(usize) -> usize = unsafe { std::mem::transmute(INGAME_TICK.load(Ordering::Acquire)) };
+    // The game is in play: the title's frame reset is held (`larp_gpu::frame_reset`).
+    larp_gpu::frame_reset::ingame_tick();
     larp_hle::reflex::tick_begin();
     let result = original(state);
     larp_hle::reflex::tick_end();
@@ -1464,7 +1536,14 @@ fn table_filled<const N: usize>(block: u64, layout: u64, table: u64) -> u64 {
     let original: extern "system" fn(u64, u64, u64) -> u64 =
         unsafe { std::mem::transmute(TABLE_FILLS[N].load(Ordering::Acquire)) };
     let result = original(block, layout, table);
-    larp_hle::tablefill::filled(table, layout);
+    // The graphics context's fill (0x4D9EFD0) may be gathered for its bind
+    // (`LARP_NATIVE_TABLES`, `larp_gpu::nativetables`); the async compute
+    // context's is told only.
+    if N == 0 {
+        larp_hle::tablefill::filled_gathering(table, layout);
+    } else {
+        larp_hle::tablefill::filled(table, layout);
+    }
     result
 }
 

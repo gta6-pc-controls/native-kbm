@@ -33,7 +33,7 @@ static RANGE: [AtomicU32; 2] = [const { AtomicU32::new(0) }; 2];
 /// The hooks are about to be placed for this build. Call before them.
 pub fn hooked(table: &'static RainHeightRange) {
     if TABLE.set(table).is_ok() {
-        #[cfg(feature = "diagnostics")]
+        #[cfg(feature = "probes")]
         larp_gpu::on_report(count::report);
     }
 }
@@ -49,7 +49,7 @@ pub unsafe fn prepared(phase: usize) {
     let pair = unsafe { ((phase + table.range_at) as *const [u32; 2]).read_unaligned() };
     RANGE[0].store(pair[0], Relaxed);
     RANGE[1].store(pair[1], Relaxed);
-    #[cfg(feature = "diagnostics")]
+    #[cfg(feature = "probes")]
     count::PHASE.store(phase, Relaxed);
 }
 
@@ -58,7 +58,7 @@ pub unsafe fn prepared(phase: usize) {
 /// the bottom of the last prepare.
 pub fn read() -> usize {
     let range_at = TABLE.get().map_or(0, |t| t.range_at);
-    #[cfg(feature = "diagnostics")]
+    #[cfg(feature = "probes")]
     count::read(range_at);
     (RANGE.as_ptr() as usize).wrapping_sub(range_at)
 }
@@ -66,7 +66,7 @@ pub fn read() -> usize {
 /// Diagnostics: how often the copy differed from the phase's own range at
 /// the build's reads, which is how often the title would have read a range
 /// that was not its depth's.
-#[cfg(feature = "diagnostics")]
+#[cfg(feature = "probes")]
 mod count {
     use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering::Relaxed};
 

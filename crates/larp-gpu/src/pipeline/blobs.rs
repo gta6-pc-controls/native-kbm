@@ -203,7 +203,13 @@ fn store() -> Option<&'static Store> {
                 Scope::Wine { pix, vkd3d }
             }
         };
+        // Our earlier builds kept PIX runs' blobs in `blobs-pix`: only a
+        // plain run adopts the stamped folder.
+        let native_scope = matches!(scope, Scope::NativeWindows(Some(WindowsIdentity { pix: false, .. })));
         let store = Store::new(dir, scope, retained_cap_now());
+        if native_scope && let Some(entries) = &store.entries {
+            adopt_legacy(entries);
+        }
         if let Some(entries) = &store.entries {
             tracing::debug!(folder = %entries.display(), "pipeline blobs: scoped entries");
         } else {
@@ -234,6 +240,52 @@ fn blobs_on() -> bool {
 /// other value keeps them.
 fn blobs_switch(value: Option<&str>) -> bool {
     !value.map(str::trim).is_some_and(|v| v == "0" || v.eq_ignore_ascii_case("off"))
+}
+
+/// The entries' folder's name (`blobs-windows-v1-...` and the like), once
+/// known ([`store`]): what the diary's and the quarantine's lines are under
+/// (`super::inflight`).
+pub(crate) fn entries_name() -> Option<String> {
+    store()?.entries.as_ref()?.file_name()?.to_str().map(str::to_owned)
+}
+
+/// Our builds before v1.1.12 kept the native Windows blobs in
+/// `blobs-w<stamp>`, the stamp of the adapter and its driver version
+/// (`crate::host::stamp_of`). The stamp of this run's adapter, set when
+/// the host device is made ([`set_legacy_stamp`]).
+static LEGACY_STAMP: OnceLock<String> = OnceLock::new();
+
+/// Called with this run's adapter's stamp once the native device is made.
+pub(crate) fn set_legacy_stamp(stamp: String) {
+    let _ = LEGACY_STAMP.set(stamp);
+}
+
+/// The first time upstream's scoped folder (`blobs-windows-v1-...`) is
+/// used while our earlier folder of the same adapter and driver
+/// (`blobs-w<stamp>`, [`LEGACY_STAMP`]) is there, that one is renamed to
+/// it: its blobs are of this very driver, so the menu's hold has nothing
+/// to make again. A folder of another stamp, or upstream's old unscoped
+/// `blobs`, is left alone (upstream scopes them so a blob of another
+/// driver is never loaded). A failed rename leaves both as they are.
+fn adopt_legacy(entries: &Path) {
+    let (Some(stamp), Some(root)) = (LEGACY_STAMP.get(), entries.parent()) else { return };
+    let old = root.join(format!("blobs-w{stamp}"));
+    if entries.exists() || !old.is_dir() {
+        return;
+    }
+    match std::fs::rename(&old, entries) {
+        Ok(()) => tracing::info!(
+            from = %old.display(),
+            to = %entries.display(),
+            "pipeline blobs: the folder of our earlier builds (same adapter and driver) is now the scoped one"
+        ),
+        Err(e) => tracing::warn!(
+            error = %e,
+            from = %old.display(),
+            to = %entries.display(),
+            "pipeline blobs: the folder of our earlier builds could not be renamed; its blobs are made again"
+        ),
+    }
 }
 
 /// Under vkd3d-proton, what it takes a cached blob by, as 16 hex digits:
@@ -375,6 +427,11 @@ pub(crate) fn label(text: String) {
 /// The pipeline this thread is making ([`label`]).
 fn label_now() -> String {
     LABEL.with(|l| l.borrow().clone())
+}
+
+/// The pipeline this thread is making ([`label`]), for other modules' lines.
+pub(crate) fn label_text() -> String {
+    label_now()
 }
 
 /// A creation of this thread, listed in [`CALLS`] until dropped.
@@ -714,6 +771,7 @@ fn pipeline_in<T>(
                     note_in_play(true, driver);
                     COUNTS.blob_bytes[kind].fetch_add(blob.len() as u64, Relaxed);
                     LOADED.fetch_add(1, Relaxed);
+                    super::inflight::loaded(name);
                     crate::host::trail(|| {
                         format!(
                             "pipeline blobs: created {} from its blob in {:.1} ms",
@@ -750,6 +808,12 @@ fn pipeline_in<T>(
             COUNTS.damaged.fetch_add(1, Relaxed);
             ("its blob damaged".to_owned(), true)
         }
+    };
+    // In the diary while the driver compiles it, and not compiled if it
+    // ended an earlier run there (`super::inflight`, after the Darner's
+    // `warm-bad.txt`).
+    let Ok(_making) = super::inflight::before_make(name, KINDS[kind] == "compute") else {
+        return Err(windows::core::Error::from(windows::Win32::Foundation::E_FAIL));
     };
     let created = Instant::now();
     let pso = {
@@ -924,15 +988,18 @@ fn write(dir: &Path, name: &str, blob: &[u8], replace: bool) {
     }
 }
 
-/// Called once a second by the host's sweep: at most
-/// every 20 s, when the title created pipelines the list lacks or
-/// entries were written since the last time, the writer appends to the
-/// list and says the counts.
+/// Called once a second by the host's sweep: when the title created
+/// pipelines the list lacks, drew with ones the list of used ones lacks
+/// (`super::created::note_drawn`) or entries were written since the last
+/// time, the writer appends to the lists and says the counts. At most every
+/// 20 s while the title is held at its menu (tens of thousands are made
+/// then), every 2 s after: what play adds is on disk at once, and a crash
+/// loses none of it.
 pub(crate) fn save_soon() {
     static LAST: AtomicU64 = AtomicU64::new(0);
     static WRITTEN: AtomicU64 = AtomicU64::new(0);
     let now = crate::host::now_ms();
-    if now < LAST.load(Relaxed) + 20_000 {
+    if now < LAST.load(Relaxed) + save_every_ms(super::make::holding_input()) {
         return;
     }
     let written = COUNTS.written.load(Relaxed);
@@ -944,6 +1011,11 @@ pub(crate) fn save_soon() {
     send(Job::Created);
 }
 
+/// How long [`save_soon`] lets pass between saves, in ms.
+pub(crate) const fn save_every_ms(holding: bool) -> u64 {
+    if holding { 20_000 } else { 2_000 }
+}
+
 /// At the end (`end_title`): waits up to 2 s for the
 /// writer's queue to be written, then says the counts.
 pub(crate) fn end() {
@@ -951,6 +1023,7 @@ pub(crate) fn end() {
     while COUNTS.queue.load(Relaxed) > 0 && began.elapsed() < Duration::from_secs(2) {
         std::thread::sleep(Duration::from_millis(10));
     }
+    super::inflight::clean_end();
     say("the end");
 }
 

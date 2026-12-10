@@ -145,6 +145,13 @@ pub fn text(key: &str) -> &str {
     lookup(key).unwrap_or(key)
 }
 
+/// The message `key` in the language `tag` (English where that language
+/// lacks it or is not bundled), whatever language is selected: for texts
+/// that follow another language than the layer's (the title's own).
+pub fn lookup_for(tag: &str, key: &str) -> Option<&'static str> {
+    lookup_in(find_index(tag).map_or(&CATALOGS[ENGLISH], |idx| &CATALOGS[idx]), key)
+}
+
 fn lookup_in(selected: &'static Catalog, key: &str) -> Option<&'static str> {
     selected.message(key).or_else(|| CATALOGS[ENGLISH].message(key))
 }
@@ -278,6 +285,16 @@ mod tests {
             }
         }
         set
+    }
+
+    #[test]
+    fn a_message_is_looked_up_in_the_language_asked_whatever_is_selected() {
+        let english = CATALOGS[ENGLISH].messages[0];
+        assert_eq!(lookup_for("en", english.0), Some(english.1));
+        assert_eq!(lookup_for("xx-unknown", english.0), Some(english.1));
+        let portuguese = &CATALOGS[find_index("pt-BR").unwrap()];
+        assert_eq!(lookup_for("pt-BR", english.0), portuguese.message(english.0).or(Some(english.1)));
+        assert_eq!(lookup_for("pt-BR", "no.such.key"), None);
     }
 
     #[test]

@@ -436,7 +436,12 @@ extern "system" fn run_phases(list: usize, b: usize, c: usize, d: usize) -> u64 
     });
     // SAFETY: the address the detour stored, of the function's moved start.
     let original: extern "system" fn(usize, usize, usize, usize) -> u64 = unsafe { std::mem::transmute(RUN_PHASES.load(Ordering::Acquire)) };
-    original(list, b, c, d)
+    // The GPU ranking's CPU path: the render thread's phases, recorded on
+    // the recording threads and waited for.
+    larp_hle::cardzones::cpu_path(larp_hle::cardzones::CpuEv::PhasesBegin);
+    let result = original(list, b, c, d);
+    larp_hle::cardzones::cpu_path(larp_hle::cardzones::CpuEv::PhasesEnd);
+    result
 }
 
 /// The function of `reset` as it was.

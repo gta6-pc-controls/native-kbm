@@ -21,7 +21,7 @@ use windows::Win32::Graphics::Dxgi::Common::{
     DXGI_FORMAT, DXGI_FORMAT_R10G10B10A2_UNORM,
 };
 use windows::Win32::Graphics::Dxgi::{
-    CreateDXGIFactory1, DXGI_OUTPUT_DESC1, IDXGIFactory1, IDXGIOutput6, IDXGISwapChain3,
+    DXGI_OUTPUT_DESC1, IDXGIOutput6, IDXGISwapChain3,
 };
 use windows::core::Interface;
 
@@ -244,8 +244,8 @@ pub fn paper_white() -> f32 {
 
 fn output_desc() -> Option<DXGI_OUTPUT_DESC1> {
     unsafe {
-        let factory: IDXGIFactory1 = CreateDXGIFactory1().ok()?;
-        let adapter = factory.EnumAdapters1(0).ok()?;
+        // The adapter the device is (to be) made on (`crate::display`).
+        let adapter = crate::display::device_adapter_or_first()?;
         let output = adapter.EnumOutputs(0).ok()?;
         let output6: IDXGIOutput6 = output.cast().ok()?;
         output6.GetDesc1().ok()

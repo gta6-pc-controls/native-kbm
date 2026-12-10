@@ -2629,6 +2629,100 @@ fn describe(g: u64, stand_in: u64) -> Result<Described, Refusal> {
     Ok(Described { desc, index_format, vertex_format, transform, indices, vertices, ib, vb, stride, swap })
 }
 
+/// D3D12's build flags the layer reads.
+const PREFER_FAST_TRACE: u32 = 0x4;
+const PREFER_FAST_BUILD: u32 = 0x8;
+
+/// `LARP_RT_FAST_TRACE`: which levels are built for the fastest trace, read once (a structure's
+/// update must be asked with the flags it was built with, so they never change in a run).
+/// `1`/`all`: both; `bottom`, `top`: that level; else none (the title's flags).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum FastTrace {
+    None,
+    Bottom,
+    Top,
+    All,
+}
+
+fn parse_fast_trace(value: Option<&str>) -> FastTrace {
+    match value.map(str::trim) {
+        Some("1" | "all") => FastTrace::All,
+        Some("bottom") => FastTrace::Bottom,
+        Some("top") => FastTrace::Top,
+        _ => FastTrace::None,
+    }
+}
+
+fn fast_trace() -> FastTrace {
+    static ON: OnceLock<FastTrace> = OnceLock::new();
+    *ON.get_or_init(|| {
+        let which = parse_fast_trace(std::env::var("LARP_RT_FAST_TRACE").ok().as_deref());
+        tracing::info!(
+            ?which,
+            "host ray tracing: LARP_RT_FAST_TRACE {:?} (structures of those levels are built PREFER_FAST_TRACE in place of the \
+             title's PREFER_FAST_BUILD or no preference; the prebuild asks the same, so the title's sizes are the host's)",
+            which
+        );
+        which
+    })
+}
+
+/// The build flags the host is given for the title's `flags` of a top (`top`) or bottom level:
+/// with `which` covering the level, PREFER_FAST_TRACE in place of PREFER_FAST_BUILD or no
+/// preference (the same structure, its nodes laid out for the fastest trace: what traces it
+/// finds is the same); else the title's.
+pub(crate) fn trace_flags(top: bool, flags: u32, which: FastTrace) -> u32 {
+    let covered = match which {
+        FastTrace::None => false,
+        FastTrace::All => true,
+        FastTrace::Bottom => !top,
+        FastTrace::Top => top,
+    };
+    if covered { flags & !PREFER_FAST_BUILD | PREFER_FAST_TRACE } else { flags }
+}
+
+/// The card's ranking (`LARP_GPU_RANK`): the structures built since the last line, by level and
+/// by the title's preference, said every ~5 s.
+fn count_build(top: bool, flags: u32) {
+    use std::sync::atomic::Ordering::Relaxed;
+    static BY: [AtomicU64; 8] = [const { AtomicU64::new(0) }; 8];
+    static SAID: Mutex<Option<std::time::Instant>> = Mutex::new(None);
+    if !crate::cardzones::rank() {
+        return;
+    }
+    let pref = if flags & PREFER_FAST_TRACE != 0 {
+        1
+    } else if flags & PREFER_FAST_BUILD != 0 {
+        2
+    } else {
+        0
+    };
+    let update = usize::from(flags & 0x20 != 0);
+    BY[usize::from(top) * 4 + if update == 1 { 3 } else { pref }].fetch_add(1, Relaxed);
+    let now = std::time::Instant::now();
+    let mut said = SAID.lock().unwrap_or_else(|e| e.into_inner());
+    let since = *said.get_or_insert(now);
+    if now.saturating_duration_since(since).as_secs_f64() < 5.0 {
+        return;
+    }
+    *said = Some(now);
+    drop(said);
+    let n: [u64; 8] = std::array::from_fn(|i| BY[i].swap(0, Relaxed));
+    tracing::info!(
+        "gpu ranking ray-tracing builds (~5 s, the title's flags; LARP_RT_FAST_TRACE {:?}): bottom levels: no preference {}, \
+         fast trace {}, fast build {}, updates {}; top levels: no preference {}, fast trace {}, fast build {}, updates {}",
+        fast_trace(),
+        n[0],
+        n[1],
+        n[2],
+        n[3],
+        n[4],
+        n[5],
+        n[6],
+        n[7],
+    );
+}
+
 /// D3D12 inputs of a structure: `count` instances at `instances` for a top level, `geometries`
 /// for a bottom level. The prebuild and the build make theirs here.
 fn host_inputs(
@@ -2644,7 +2738,7 @@ fn host_inputs(
         } else {
             D3D12_RAYTRACING_ACCELERATION_STRUCTURE_TYPE_BOTTOM_LEVEL
         },
-        Flags: D3D12_RAYTRACING_ACCELERATION_STRUCTURE_BUILD_FLAGS(flags as i32),
+        Flags: D3D12_RAYTRACING_ACCELERATION_STRUCTURE_BUILD_FLAGS(trace_flags(top, flags, fast_trace()) as i32),
         NumDescs: if top { count } else { geometries.len() as u32 },
         DescsLayout: D3D12_ELEMENTS_LAYOUT_ARRAY,
         Anonymous: if top {
@@ -3207,6 +3301,7 @@ fn record_jobs(ready: &Ready, l: &HostList, mut jobs: Vec<Job>, rehydrate: bool)
             }
             // SAFETY: a live buffer.
             let instance_descs = instances.map_or(0, |t| unsafe { t.0.GetGPUVirtualAddress() });
+            count_build(job.top, flags);
             let inputs = host_inputs(job.top, flags, job.count, &job.geometries, instance_descs);
             let info = job.info;
             let updating = flags & 0x20 != 0;
@@ -5111,6 +5206,44 @@ pub(crate) fn report(frames: f64) {
     );
     if !examples.is_empty() {
         tracing::debug!("  host ray tracing, committed hits' samples (lanes since the last report):\n{}", examples.join("\n"));
+    }
+}
+
+#[cfg(test)]
+mod fast_trace_tests {
+    use super::{FastTrace, PREFER_FAST_BUILD, PREFER_FAST_TRACE, parse_fast_trace, trace_flags};
+
+    #[test]
+    fn the_switch_reads_its_levels() {
+        assert_eq!(parse_fast_trace(None), FastTrace::None);
+        assert_eq!(parse_fast_trace(Some("0")), FastTrace::None);
+        assert_eq!(parse_fast_trace(Some(" 1 ")), FastTrace::All);
+        assert_eq!(parse_fast_trace(Some("all")), FastTrace::All);
+        assert_eq!(parse_fast_trace(Some("bottom")), FastTrace::Bottom);
+        assert_eq!(parse_fast_trace(Some("top")), FastTrace::Top);
+    }
+
+    #[test]
+    fn only_the_preference_changes() {
+        const UPDATE: u32 = 0x1;
+        const COMPACT: u32 = 0x2;
+        const MINIMIZE: u32 = 0x10;
+        const PERFORM: u32 = 0x20;
+        for flags in [0, PREFER_FAST_BUILD, PREFER_FAST_TRACE, UPDATE | PREFER_FAST_BUILD, COMPACT | MINIMIZE, UPDATE | PERFORM | PREFER_FAST_BUILD] {
+            for top in [false, true] {
+                // Off: the title's flags.
+                assert_eq!(trace_flags(top, flags, FastTrace::None), flags);
+                let on = trace_flags(top, flags, FastTrace::All);
+                assert_eq!(on & PREFER_FAST_TRACE, PREFER_FAST_TRACE);
+                assert_eq!(on & PREFER_FAST_BUILD, 0);
+                // Every other bit as it was: update, compaction, memory, an update's own.
+                assert_eq!(on & !(PREFER_FAST_TRACE | PREFER_FAST_BUILD), flags & !(PREFER_FAST_TRACE | PREFER_FAST_BUILD));
+                // The same mapping at a structure's build and at its update.
+                assert_eq!(trace_flags(top, flags | PERFORM, FastTrace::All), on | PERFORM);
+            }
+            assert_eq!(trace_flags(true, flags, FastTrace::Bottom), flags);
+            assert_eq!(trace_flags(false, flags, FastTrace::Top), flags);
+        }
     }
 }
 

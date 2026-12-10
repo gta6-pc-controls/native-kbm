@@ -304,6 +304,12 @@ pub fn is_open() -> bool {
     super::menu_open()
 }
 
+/// [`is_open`] for the present (`crate::menucursor`'s arrow), which must
+/// never wait on the settings' lock: upstream's flag is already lock-free.
+pub fn is_open_now() -> bool {
+    super::menu_open()
+}
+
 fn nearest_sens_idx(sens: f32) -> usize {
     SENS_STEPS
         .iter()

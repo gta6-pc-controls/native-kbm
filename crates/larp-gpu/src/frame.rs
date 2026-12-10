@@ -39,6 +39,43 @@ fn clock() -> std::sync::MutexGuard<'static, Option<Clock>> {
     CLOCK.lock().unwrap_or_else(|e| e.into_inner())
 }
 
+/// No interval of ours: the title's is kept.
+const NONE: u64 = u64::MAX;
+/// Our frame interval in microseconds, 0 for no wait at all, [`NONE`] for
+/// the title's own. The title asks only intervals of a 60 Hz (or 120 Hz)
+/// display, a table read by `title+0x247ab10`, whatever its frame-rate cap;
+/// its game clock takes real time with a least step of 1/cap
+/// (`title+0x22435d9`), so above 60 the interval must follow the cap.
+static OURS_US: AtomicU64 = AtomicU64::new(NONE);
+
+/// The frame rate above 60 asked by `LARP_FRAME_RATE` (61..=1000, 1000 =
+/// no limit), the same value the settings put in the title's cap
+/// (`video.frameRateLimit`, `+0x660`), so the clock's least step is never
+/// longer than a frame. 30, 40, 60 and unset keep the title's interval.
+fn rate_asked() -> Option<u32> {
+    let v = std::env::var("LARP_FRAME_RATE").ok()?;
+    let n: u32 = v.trim().parse().ok()?;
+    (61..=1000).contains(&n).then_some(n)
+}
+
+/// Called once before the title runs, with whether the title's code that
+/// the override relies on is the one of the build checked (its interval
+/// table, the clock's least step from the cap): only then a rate above 60
+/// takes the place of the title's interval.
+pub fn allow_rate_override(build_ok: bool) {
+    let Some(rate) = rate_asked() else { return };
+    if !build_ok {
+        tracing::warn!(
+            rate,
+            "frame rate: the title's code differs from the build checked; its own interval kept (60 at most)"
+        );
+        return;
+    }
+    let us = if rate >= 1000 { 0 } else { 1_000_000 / u64::from(rate) };
+    OURS_US.store(us, Ordering::Relaxed);
+    tracing::info!(rate, interval_us = us, "frame rate: above 60, our interval in place of the title's");
+}
+
 /// Device method: a frame every `length` microseconds. The period is how
 /// many intervals a frame may take to reach the display (pipeline depth),
 /// not part of the rate.
@@ -49,11 +86,21 @@ pub(crate) extern "system" fn set_interval(
     _period: u32,
     _flags: u32,
 ) -> HRESULT {
-    let interval = match length {
+    let title = match length {
         0 => SIXTIETH,
         us => Duration::from_micros(u64::from(us)),
     };
-    tracing::info!(?interval, "frame interval: asked by the title");
+    let interval = match OURS_US.load(Ordering::Relaxed) {
+        NONE => {
+            tracing::info!(interval = ?title, "frame interval: asked by the title");
+            title
+        }
+        us => {
+            let ours = Duration::from_micros(us);
+            tracing::info!(?ours, ?title, "frame interval: ours (LARP_FRAME_RATE) in place of the title's");
+            ours
+        }
+    };
     // A new interval starts from now, after the last tick handed out.
     let first = LAST
         .iter()

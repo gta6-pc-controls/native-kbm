@@ -3,8 +3,10 @@
 //! offsets or byte-pattern signatures).
 
 pub mod hooks;
+pub mod keyboard_art;
 pub mod mips;
 pub mod prompts;
+pub mod rbf0;
 pub mod settings;
 pub mod sgd5;
 pub mod subrender;

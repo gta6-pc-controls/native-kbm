@@ -109,6 +109,7 @@ impl Drop for FenceRef {
 }
 /// The title's call: the value.
 extern "system" fn completed(this: This) -> u64 {
+    let _rank = crate::cmdrank::call(crate::cmdrank::Row::FenceGetCompletedValue);
     let _zone = larp_tracy::zone_fine!("fence: completed value");
     fence(this).value.load(Ordering::Acquire)
 }
@@ -140,6 +141,7 @@ impl Fence {
 }
 
 extern "system" fn set_event_on_completion(this: This, value: u64, event: *mut c_void) -> HRESULT {
+    let _rank = crate::cmdrank::call(crate::cmdrank::Row::FenceSetEventOnCompletion);
     let _zone = larp_tracy::zone!("fence: SetEventOnCompletion");
     let fence = fence(this);
     if event.is_null() {
@@ -181,6 +183,8 @@ pub(crate) fn set(this: This, value: u64) {
     fence.changed.notify_all();
 }
 pub(crate) extern "system" fn signal(this: This, value: u64) -> HRESULT {
+    // (larp's own call from the queue's Signal, in its place, is not counted)
+    let _rank = crate::cmdrank::call(crate::cmdrank::Row::FenceSignal);
     set(this, value);
     // A queue may have waited for it: what it held runs now.
     crate::queue::release_held(false, crate::queue::Releaser::Fence);

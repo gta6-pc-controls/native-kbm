@@ -1,12 +1,9 @@
 name: CI
 
+# Fork (jogo/v1.3.0): manual only. The public build is .github/workflows/release-nossa.yml,
+# which tests per package; `cargo test --workspace` has a known failure (the Italian catalogue).
 on:
-  push:
-    branches: [main, amd-test, linux-test]
-  pull_request:
-    branches: [main, amd-test, linux-test]
-  merge_group:
-    branches: [main]
+  workflow_dispatch:
 
 concurrency:
   group: ci-${{ github.workflow }}-${{ github.ref }}

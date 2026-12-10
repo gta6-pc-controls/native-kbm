@@ -768,6 +768,15 @@ extern "system" fn execute(this: This, count: u32, lists: *const This) {
         // SAFETY: the title passes `count` lists.
         let lists = unsafe { std::slice::from_raw_parts(lists, count as usize) };
         larp_tracy::title_thread_name("title: submits");
+        crate::cmdrank::submitted(count);
+        // The GPU ranking's: when the title asked, for the time the host
+        // queue stood idle before the submissions made here.
+        crate::cardzones::cpu_path(crate::cardzones::CpuEv::TitleSubmit);
+        let _asked = crate::cardzones::title_submits(if this.is_null() {
+            crate::queues::GRAPHICS
+        } else {
+            crate::queues::for_kind(queue(this).kind)
+        });
         let _zones = crate::submitzones::enter(crate::submitzones::Place::Queue);
         #[cfg(feature = "diagnostics")]
         crate::passes::submitted(
@@ -908,6 +917,7 @@ extern "system" fn set_marker(
     data: *const std::ffi::c_void,
     size: u32,
 ) {
+    crate::cardzones::title_event(true);
     // SAFETY: caller passes `data` readable for `size` bytes (or null/0) while queued.
     if let Some(decoded) = unsafe {
         crate::pix::decode_marker_ptr(crate::pix::EventKind::SetMarker, metadata, data, size)
@@ -922,6 +932,7 @@ extern "system" fn begin_event(
     data: *const std::ffi::c_void,
     size: u32,
 ) {
+    crate::cardzones::title_event(true);
     // SAFETY: caller passes `data` readable for `size` bytes (or null/0) while queued.
     if let Some(decoded) = unsafe {
         crate::pix::decode_marker_ptr(crate::pix::EventKind::BeginEvent, metadata, data, size)
@@ -931,6 +942,7 @@ extern "system" fn begin_event(
 }
 
 extern "system" fn end_event(this: This) {
+    crate::cardzones::title_event(true);
     if crate::pix::enabled() {
         apply_pix_marker(this, crate::pix::DecodedMarker::end_event());
     }
@@ -942,6 +954,7 @@ extern "system" fn insert_gpu_marker(
     data: *const std::ffi::c_void,
     size: u32,
 ) {
+    crate::cardzones::title_event(true);
     // SAFETY: caller passes `data` readable for `size` bytes (or null/0) while queued.
     if let Some(decoded) = unsafe { crate::pix::decode_gpu_marker_ptr(opcode, data, size) } {
         apply_pix_marker(this, decoded);
@@ -1176,6 +1189,15 @@ extern "system" fn present(
     _parameters: *const u8,
 ) -> HRESULT {
     larp_tracy::title_thread_name("title: presents");
+    // The GPU ranking's CPU path: the present call, start and end.
+    crate::cardzones::cpu_path(crate::cardzones::CpuEv::PresentBegin);
+    struct PresentEnds;
+    impl Drop for PresentEnds {
+        fn drop(&mut self) {
+            crate::cardzones::cpu_path(crate::cardzones::CpuEv::PresentEnd);
+        }
+    }
+    let _ends = PresentEnds;
     let _zones = crate::submitzones::enter(crate::submitzones::Place::Present);
     let _timed = crate::framewaits::call(crate::framewaits::Call::Present);
     #[cfg(feature = "diagnostics")]

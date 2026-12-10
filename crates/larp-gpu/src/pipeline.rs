@@ -643,9 +643,24 @@ fn parse_skip_hashes(value: &str) -> Vec<String> {
 
 fn skipped_shader(shaders: &[Arc<Shader>]) -> Option<&str> {
     static HASHES: OnceLock<Vec<String>> = OnceLock::new();
+    // `LARP_SKIP_PROGRAM` (the ablation's name, `crate::ablation`) adds to
+    // `LARP_SKIP_PIPELINES`: the translated program hashes the GPU ranking
+    // prints; their pipelines' draws, dispatches and indirect executions
+    // are dropped (diagnostic only).
     let hashes = HASHES.get_or_init(|| {
-        let value = std::env::var("LARP_SKIP_PIPELINES").unwrap_or_default();
-        parse_skip_hashes(&value)
+        let mut hashes = Vec::new();
+        for name in ["LARP_SKIP_PIPELINES", "LARP_SKIP_PROGRAM"] {
+            let value = std::env::var(name).unwrap_or_default();
+            hashes.extend(parse_skip_hashes(&value).into_iter().filter(|h| !hashes.contains(h)).collect::<Vec<_>>());
+        }
+        if !hashes.is_empty() {
+            tracing::info!(
+                "pipelines skipped (LARP_SKIP_PIPELINES / LARP_SKIP_PROGRAM): the draws, dispatches and indirect executions \
+                 of the pipelines with program {} are dropped",
+                hashes.join(", ")
+            );
+        }
+        hashes
     });
     if hashes.is_empty() {
         return None;
@@ -957,9 +972,10 @@ static FUNCTIONS: Table<24> = {
 };
 
 mod blobs;
-pub(crate) use blobs::{WindowsIdentity, set_windows_identity};
+pub(crate) use blobs::{WindowsIdentity, set_legacy_stamp, set_windows_identity};
 mod created;
 pub(crate) mod host;
+mod inflight;
 mod known;
 mod make;
 mod manifest;
@@ -1027,6 +1043,7 @@ pub(crate) fn prepare_host() {
 pub fn save_pipeline_cache() {
     blobs::end();
     blobs::save_created();
+    make::say_after_hold("the end");
 }
 
 /// The diagnostics report's line of the pipeline blobs (`blobs::report`).

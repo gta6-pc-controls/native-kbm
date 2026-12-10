@@ -51,6 +51,9 @@ pub fn frame_begins() {
     let Some(address) = stage_address() else { return };
     let Some((stage, _)) = requested_stage() else { return };
     if request == 0 { return; }
+    // In play the title's frame reset frees what the next frame still uses
+    // (`larp_gpu::frame_reset`): the new size waits until it is not.
+    if larp_gpu::frame_reset::in_play() { return; }
     let desired = u64::from(stage.0) | u64::from(stage.1) << 32;
     // SAFETY: the aligned atomic storage and the game's reset byte remain
     // allocated for the process lifetime.

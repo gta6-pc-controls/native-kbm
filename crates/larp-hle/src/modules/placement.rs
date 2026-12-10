@@ -265,7 +265,7 @@ fn parse_mode(value: Option<&std::ffi::OsStr>) -> Mode {
 pub fn start() {
     if bound_to().is_some() {
         larp_gpu::on_frame_thread(frame_thread);
-        #[cfg(feature = "diagnostics")]
+        #[cfg(feature = "probes")]
         larp_gpu::on_report(report);
     }
 }
@@ -354,7 +354,7 @@ fn frame_thread() {
 }
 
 /// The report's line, when threads were bound since the last one.
-#[cfg(feature = "diagnostics")]
+#[cfg(feature = "probes")]
 fn report() {
     static SAID: Mutex<[u64; 3]> = Mutex::new([0; 3]);
     let now: [u64; 3] = std::array::from_fn(|i| BOUND_THREADS[i].load(Relaxed));

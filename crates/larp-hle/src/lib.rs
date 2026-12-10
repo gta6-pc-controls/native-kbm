@@ -31,21 +31,64 @@ macro_rules! assert_layout {
 pub mod firstperson;
 pub mod fov;
 mod host;
+#[cfg(any(test, feature = "probes"))]
+pub mod actionprobe;
+pub mod lastinput;
+pub mod input_gates;
 pub mod mousehook;
 pub mod screenfx;
+pub mod mouselook;
+pub mod mousesens;
 pub mod modules;
 pub mod inputnames;
 mod registry;
 pub mod rainrange;
+pub mod keymap;
+pub mod keymapscreen;
+pub mod keymaprow;
+#[cfg(any(test, feature = "probes"))]
+pub mod keyautotest;
+pub mod namehash;
+#[cfg(any(test, feature = "probes"))]
+pub mod uitrace;
 pub mod runtime;
+pub mod input_state;
+pub mod nativekbm;
 pub mod mapmouse;
+pub mod menucursor;
+pub mod memcheck;
 pub mod settings;
 pub mod weather;
 pub mod spatial_fallback;
+pub mod graphicsmenu;
+pub mod framereset;
+pub mod renderctxprobe;
+pub mod videooptions;
+#[cfg(feature = "probes")]
+pub mod uicursorprobe;
+pub mod menumappings;
+pub mod menupointer;
+pub mod inputrules;
 pub mod vehicle;
+pub mod exitgame;
+pub mod vtslot;
+pub mod playerstate;
+pub mod prompticons;
+#[cfg(any(test, feature = "probes"))]
+pub mod promptprobe;
+pub mod promptrefresh;
+pub mod promptrelayout;
+pub mod promptroute;
+pub mod prompttext;
+pub mod actionnames;
+pub mod contextprobe;
+pub mod kbmprobe;
+#[cfg(any(test, feature = "probes"))]
+pub mod rowprobe;
 
 pub use host::HostPolicy;
 pub use registry::{HleExport, HleModule, registry};
+pub use larp_gpu::ablation;
 pub use larp_gpu::bvh;
 pub use larp_gpu::cardmem;
 pub use larp_gpu::cardzones;

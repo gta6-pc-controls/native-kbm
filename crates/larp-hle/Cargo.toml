@@ -58,7 +58,11 @@ windows-sys = { workspace = true, features = [
 
 [features]
 # Debugging switches (scripted keys and the like).
-diagnostics = ["larp-gpu/diagnostics", "larp-loader/diagnostics"]
+diagnostics = ["probes", "larp-gpu/diagnostics"]
+# What `larp`'s `input-probes` asks for: the debugging switches of this crate
+# (probes, debug logs, scripted keys) and the loader's, without the GPU
+# statistics of `larp-gpu/diagnostics`, which run inside every draw.
+probes = ["larp-loader/diagnostics"]
 # NVIDIA's Aftermath (`larp-gpu` `aftermath.rs`).
 aftermath = ["larp-gpu/aftermath"]
 

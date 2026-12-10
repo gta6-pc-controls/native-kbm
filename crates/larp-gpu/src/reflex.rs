@@ -385,9 +385,13 @@ fn sleep_enabled() -> bool {
 /// The title's update thread is about to run a game tick: the driver's
 /// sleep, then the simulation of a new frame begins.
 pub fn tick_begin() {
-    let Some(api) = api() else { return };
+    let Some(api) = api() else {
+        crate::cardzones::cpu_path(crate::cardzones::CpuEv::TickBegin);
+        return;
+    };
     let frame = number();
-    if sleep_enabled() {
+    // (`LARP_GPU_AB=reflex`: the GPU ranking's B windows go without it.)
+    if sleep_enabled() && !crate::cardzones::ab_reflex_sleep_off() {
         let _zone = larp_tracy::zone!("Reflex: the driver's sleep before the game tick");
         let before = Instant::now();
         let refused = if api.streamline {
@@ -401,6 +405,8 @@ pub fn tick_begin() {
         }
         slept(before.elapsed().as_micros() as u64);
     }
+    // (After the sleep: the GPU ranking's CPU path has it between ticks.)
+    crate::cardzones::cpu_path(crate::cardzones::CpuEv::TickBegin);
     TICK.store(frame, Relaxed);
     mark(api, frame, Kind::SimulationStart);
 }
@@ -414,6 +420,7 @@ fn slept(us: u64) {
 
 /// The game tick [`tick_begin`] opened has returned.
 pub fn tick_end() {
+    crate::cardzones::cpu_path(crate::cardzones::CpuEv::TickEnd);
     let frame = TICK.swap(0, Relaxed);
     if frame != 0
         && let Some(api) = api()
@@ -426,6 +433,7 @@ pub fn tick_end() {
 /// for the render thread. Outside a tick (the title's start and end) and at
 /// a tick's second flip, nothing.
 pub fn frame_built() {
+    crate::cardzones::cpu_path(crate::cardzones::CpuEv::Flip);
     let frame = TICK.load(Relaxed);
     if frame != 0 && FLIPPED.swap(frame, Relaxed) != frame && BUILT.swap(frame, Relaxed) != 0 {
         NOT_BEGUN.fetch_add(1, Relaxed);
@@ -437,6 +445,10 @@ pub fn frame_built() {
 /// origin event. A record that has its token is shown again with no origin
 /// event; its present takes a number of its own.
 pub fn frame_posted(token: u64) {
+    crate::cardzones::cpu_path(crate::cardzones::CpuEv::Posted);
+    // `LARP_HEAP_PASS_ASYNC`: the heap buffer views pass's look starts now,
+    // on its own thread, while the title records the frame.
+    crate::draw::heap_pass_kick();
     let built = BUILT.swap(0, Relaxed);
     if token != 0 {
         NOT_BEGUN.fetch_add(u64::from(built != 0), Relaxed);

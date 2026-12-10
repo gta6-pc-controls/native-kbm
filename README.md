@@ -4,6 +4,39 @@
 [![Latest Release](https://img.shields.io/github/v/release/larpcity/larp?label=latest%20stable)](https://github.com/larpcity/larp/releases/latest)
 [![License: GPL-3.0-or-later](https://img.shields.io/badge/license-GPL--3.0--or--later-blue.svg)](LICENSE)
 
+**English** · [Português](README.pt-BR.md)
+
+## LarpCity v1.3.1-rc.3 with native keyboard and mouse
+
+Not an official LarpCity build ([official here](https://github.com/larpcity/larp/releases)). Keyboard and mouse go into the game's own control system, the way RDR2 PC does it, with no virtual pad. Game build: 1.0.2.1.
+
+**Made with help from Tang** ([Tang000010](https://github.com/Tang000010), han987980@gmail.com): he reviewed our key code, found real bugs, and gave us the input context tree that the Esc rule and the conflict check use. Thank you, Tang!
+
+### Install
+1. Install the [official LarpCity v1.3.1-rc.3](https://github.com/larpcity/larp/releases/tag/v1.3.1-rc.3) (FULL) as its README says.
+2. Rename the official `Larp\bin\larp.exe` to `larp-official.exe` (to go back).
+3. Download the zip from [Releases](https://github.com/nicolasferreiraxn/larp/releases) and extract it into the folder that **contains** `Larp`.
+4. Start `series-x.cmd` / `series-s.cmd` as usual. No `.bat` needed.
+
+### Use
+- Click inside the game to capture the mouse (Alt+Tab lets it go).
+- Change keys: Pause → **Settings → Controls → "Mouse and keyboard"**. Each action has two key boxes (key 1 | key 2), as on RDR2 PC: hover or ←/→ picks a box, Enter/click changes it, Delete/right click clears it, Backspace restores the default. The mouse wheel scrolls the list.
+- Weapon wheel (hold Tab): a pointer on screen; hover an item to pick it, click an item on the items page to use it, R changes the page, E/Q the item in a slot, G/H the medicine. With the pointer on no item, releasing Tab keeps your weapon.
+- People (no weapon in hand): right click locks on (set **Accessibility → "Interact" = Press** for a single click); then R = friendly, F = hostile, E = rob.
+- **144 fps:** copy `nossa.example.ini` to `nossa.ini` and uncomment `LARP_FRAME_RATE = 144`.
+- Problem? Run `Larp\bin\larp.exe zip-logs` and open an issue here with the zip.
+
+### What works
+- Tested in game: native keyboard and mouse with nothing to set up, the RDR2-style key page (two boxes per action, the whole list, the wheel scrolls without moving the focus), the weapon wheel with the pointer, R/F/E while locked on or aiming at someone, switching character in a car (hold Alt, then Q), the mouse wheel for the scope, mouse look, the menu pointer, PC key prompts, 144 fps, mouse capture even with a drifting controller plugged in.
+- Fixed, to be confirmed in game: mouse aim in the zombie arcade minigame (hold the left button), one WASD icon for hotwiring, Esc in the shower and with a notification, O to detach the boat, C to focus in a vehicle.
+- Performance is the same as the official v1.3.1-rc.3. The Graphics tab is off.
+
+No game files: the key page's row and the texts in other languages are read from your own game at run time. GPL-3.0-or-later, like upstream.
+
+---
+
+*The upstream README follows unchanged.*
+
 **LarpCity** is a modified version of [VIctory](https://github.com/Marvisak/VIctory), a
 compatibility layer that runs an Xbox Series title natively on Windows from
 files the user supplies. LarpCity is its own project: it is not CNF's original `larp` ("CNF-Larp", the base it started from, see [Credits](#credits-contributors--license)) and not one of the other forks (`larp-amd`, `VIda-LARP`, `larp-amd-linux`, Darner, ...). A current LarpCity build shows `LarpCity vX.Y.Z` after the game's title in the window's title bar (LarpCity releases before v1.2.4 showed `larp NN fps` with no version; a build you compile yourself shows `LarpCity dev`) and writes a `LarpCity ... larp build vX.Y.Z` line to its log at start. The program and its files keep their names: `larp.exe`, the `Larp\` folder, `settings.ini` and every `LARP_*` variable.

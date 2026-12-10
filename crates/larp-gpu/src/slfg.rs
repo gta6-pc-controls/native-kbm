@@ -384,26 +384,35 @@ fn requirements(sl: &Sl, feature: u32) -> String {
 fn default_adapter() -> Option<(String, windows::Win32::Foundation::LUID)> {
     // SAFETY: plain factory and adapter queries.
     unsafe {
-        let mut listed = Vec::new();
-        if let Ok(factory) = CreateDXGIFactory2::<IDXGIFactory6>(DXGI_CREATE_FACTORY_FLAGS(0)) {
-            // As in create_host_device: the order ends at the first error.
-            while let Ok(adapter) = factory.EnumAdapterByGpuPreference::<IDXGIAdapter1>(
-                listed.len() as u32,
-                DXGI_GPU_PREFERENCE_HIGH_PERFORMANCE,
-            ) {
-                listed.push(adapter.GetDesc1().ok());
+        // Ours: the card the device is made on, or the one the title's
+        // Graphics page chose for this start (`crate::display`,
+        // `LARP_ADAPTER`). Neither known yet: upstream's pick below, the
+        // card `create_host_device` tries first.
+        let known = crate::display::adapter_in_use().or_else(crate::display::chosen_adapter).is_some();
+        let desc = if known {
+            crate::display::device_adapter_or_first()?.GetDesc1().ok()?
+        } else {
+            let mut listed = Vec::new();
+            if let Ok(factory) = CreateDXGIFactory2::<IDXGIFactory6>(DXGI_CREATE_FACTORY_FLAGS(0)) {
+                // As in create_host_device: the order ends at the first error.
+                while let Ok(adapter) = factory.EnumAdapterByGpuPreference::<IDXGIAdapter1>(
+                    listed.len() as u32,
+                    DXGI_GPU_PREFERENCE_HIGH_PERFORMANCE,
+                ) {
+                    listed.push(adapter.GetDesc1().ok());
+                }
             }
-        }
-        let desc = match first_tried(&listed) {
-            // A card without a description is tried there too; it has no
-            // LUID to check here.
-            Some(at) => listed[at]?,
-            None => CreateDXGIFactory1::<IDXGIFactory1>()
-                .ok()?
-                .EnumAdapters1(0)
-                .ok()?
-                .GetDesc1()
-                .ok()?,
+            match first_tried(&listed) {
+                // A card without a description is tried there too; it has no
+                // LUID to check here.
+                Some(at) => listed[at]?,
+                None => CreateDXGIFactory1::<IDXGIFactory1>()
+                    .ok()?
+                    .EnumAdapters1(0)
+                    .ok()?
+                    .GetDesc1()
+                    .ok()?,
+            }
         };
         let len = desc.Description.iter().position(|&c| c == 0).unwrap_or(desc.Description.len());
         Some((String::from_utf16_lossy(&desc.Description[..len]), desc.AdapterLuid))

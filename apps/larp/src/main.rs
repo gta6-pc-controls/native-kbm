@@ -19,6 +19,7 @@ mod mods;
 #[cfg(windows)]
 mod nvprofile;
 mod pieces;
+mod profile;
 mod recommend;
 mod run;
 mod shader;
@@ -225,8 +226,13 @@ fn parse_budget_mb(value: &str) -> Result<u64, String> {
 }
 
 fn main() -> Result<()> {
+    // SAFETY: the first line of `main`: no other thread exists and nothing
+    // has read the environment yet (`agility::choose` reads `LARP_AGILITY`,
+    // so the profile comes before it).
+    let profile = unsafe { profile::apply() };
     agility::choose();
     larp_core::logging::init();
+    profile.log();
     larp_tracy::thread_name("larp-main");
     larp_tracy::wait_for_profiler();
     let cli = Cli::parse();

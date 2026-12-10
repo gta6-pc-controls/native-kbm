@@ -255,18 +255,55 @@ impl PadState {
 /// something since the start.
 static HOST_PAD_USED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 
-struct PadActivity([AtomicU64; PADS]);
+/// Per host slot: until when its pad counts as in use; and the analog values
+/// (triggers, sticks) last taken as a move ([`PadActivity::observe`]).
+struct PadActivity([AtomicU64; PADS], std::sync::Mutex<[Option<[f32; 6]>; PADS]>);
+
+/// An analog value moved by more than this since the last move counts as the
+/// user's hand (a resting pad's noise is a few thousandths).
+const PAD_MOVE: f32 = 0.02;
+/// An analog value past this is held there on purpose (a drifting stick
+/// rests well short of it).
+const PAD_PINNED: f32 = 0.9;
 
 impl PadActivity {
-    const fn new() -> Self { Self([const { AtomicU64::new(0) }; PADS]) }
+    const fn new() -> Self { Self([const { AtomicU64::new(0) }; PADS], std::sync::Mutex::new([None; PADS])) }
 
+    /// Ours (09/12): a pad is in use when a button is down, an analog value is
+    /// held at its end, or one past [`PadState::pressed`]'s 0.25 has moved. A
+    /// stick or trigger resting off centre and still (drift: an Xbox pad lying
+    /// on the desk with its right stick at -0.44) is not the user: before, it
+    /// kept the pad "in use" for good, so a click never captured the mouse
+    /// (`maps_keys`) and the camera got no mouse at all.
     fn observe(&self, slot: usize, pad: &PadState, now: u64) {
-        if pad.pressed() {
+        let axes = [pad.left_trigger, pad.right_trigger, pad.left_x, pad.left_y, pad.right_x, pad.right_y];
+        let moved = {
+            let mut anchors = self.1.lock().unwrap_or_else(|e| e.into_inner());
+            match anchors[slot] {
+                Some(at) if at.iter().zip(axes).all(|(a, v)| (v - a).abs() <= PAD_MOVE) => false,
+                Some(_) => {
+                    anchors[slot] = Some(axes);
+                    true
+                }
+                // The first reading of a pad is its rest, not a move.
+                None => {
+                    anchors[slot] = Some(axes);
+                    false
+                }
+            }
+        };
+        let in_use = pad.buttons != 0
+            || axes.iter().any(|v| v.abs() > PAD_PINNED)
+            || (moved && pad.pressed());
+        if in_use {
             self.0[slot].store(now.saturating_add(300_000), Ordering::Relaxed);
         }
     }
 
-    fn gone(&self, slot: usize) { self.0[slot].store(0, Ordering::Relaxed); }
+    fn gone(&self, slot: usize) {
+        self.0[slot].store(0, Ordering::Relaxed);
+        self.1.lock().unwrap_or_else(|e| e.into_inner())[slot] = None;
+    }
 
     fn maps_keys(&self, mode: mouse::ControlsMode, ever_used: bool, now: u64) -> bool {
         match mode {
@@ -282,6 +319,14 @@ static ACTIVITY: PadActivity = PadActivity::new();
 
 fn maps_keys() -> bool {
     ACTIVITY.maps_keys(mouse::controls_mode(), HOST_PAD_USED.load(Ordering::Relaxed), now())
+}
+
+/// A pad of the host (XInput or PlayStation; not the keyboard's stand-in)
+/// pressed something in the last ~0.3 s: `crate::lastinput` tells a real
+/// pad from the stand-in pad's echo of the keyboard and mouse.
+pub(crate) fn host_pad_recent() -> bool {
+    let now = now();
+    ACTIVITY.0.iter().any(|until| now < until.load(Ordering::Relaxed))
 }
 
 #[cfg(test)]
@@ -305,6 +350,44 @@ fn idle_or_disconnected_pads_hand_mapped_input_back_without_stealing_it_from_ano
     activity.gone(1);
     assert!(activity.maps_keys(Auto, true, 610_001));
     assert!(!activity.maps_keys(Pad, true, 610_001));
+}
+
+#[cfg(test)]
+#[test]
+fn a_drifting_stick_at_rest_is_not_a_pad_in_use_but_a_moved_or_pinned_one_is() {
+    use mouse::ControlsMode::Auto;
+    let activity = PadActivity::new();
+    // 09/12's pad: right stick resting at -0.44, nothing touched, polled every 8 ms.
+    let drift = PadState { right_x: -0.0008, right_y: -0.438, left_x: -0.017, left_y: 0.038, ..Default::default() };
+    for t in 0..200u64 {
+        let jitter = PadState { right_y: drift.right_y + if t % 2 == 0 { 0.001 } else { -0.001 }, ..drift };
+        activity.observe(0, &jitter, t * 8_000);
+        assert!(activity.maps_keys(Auto, true, t * 8_000 + 1), "drift at poll {t}");
+    }
+    // The user takes the stick: a move past 0.25 is the pad in use, for 0.3 s.
+    let moved = PadState { right_y: -0.8, ..drift };
+    activity.observe(0, &moved, 2_000_000);
+    assert!(!activity.maps_keys(Auto, true, 2_000_001));
+    // Held still at -0.8 (not pinned): in use until 0.3 s after the move.
+    activity.observe(0, &moved, 2_200_000);
+    assert!(!activity.maps_keys(Auto, true, 2_200_001));
+    activity.observe(0, &moved, 2_400_000);
+    assert!(activity.maps_keys(Auto, true, 2_400_001));
+    // Pinned at the end (running with the stick all the way): in use while held.
+    let pinned = PadState { left_y: 1.0, ..moved };
+    activity.observe(0, &pinned, 2_500_000);
+    activity.observe(0, &pinned, 3_500_000);
+    assert!(!activity.maps_keys(Auto, true, 3_500_001));
+    // A trigger held all the way (accelerating) too.
+    let throttle = PadState { right_trigger: 1.0, ..drift };
+    let activity = PadActivity::new();
+    activity.observe(0, &throttle, 0);
+    activity.observe(0, &throttle, 1_000_000);
+    assert!(!activity.maps_keys(Auto, true, 1_000_001));
+    // Unplugged and plugged back: its first reading is its rest again.
+    activity.gone(0);
+    activity.observe(0, &drift, 2_000_000);
+    assert!(activity.maps_keys(Auto, true, 2_000_001));
 }
 /// Per host slot: the times the host's state for it changed (its packet
 /// number), since the last report.
@@ -361,6 +444,57 @@ impl Packets {
     fn gone(&mut self, slot: usize) {
         if self.packet[slot].take().is_some() { ACTIVITY.gone(slot); }
     }
+}
+
+/// The Enter keys held, as the window's key messages tell them
+/// ([`note_key_message`]): `GetAsyncKeyState` has one `VK_RETURN` for the
+/// main Enter and the keypad's, the title's key table two (`KEY_RETURN`
+/// 0x0D, `KEY_NUMPADENTER` 0xFD; the keypad's is the extended one, the
+/// message's lParam bit 24).
+static ENTER_MAIN_DOWN: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+static ENTER_NUMPAD_DOWN: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+/// The title's `KEY_NUMPADENTER` (`crate::inputnames`).
+pub(crate) const KEY_NUMPADENTER: u8 = 0xFD;
+const VK_RETURN: u8 = 0x0D;
+
+/// A key message of the window (`mouse::handle_window_message`, every
+/// message of the title's windows): which Enter went down or up.
+pub(crate) fn note_key_message(message: u32, wparam: usize, lparam: isize) {
+    const WM_KEYDOWN: u32 = 0x0100;
+    const WM_KEYUP: u32 = 0x0101;
+    const WM_SYSKEYDOWN: u32 = 0x0104;
+    const WM_SYSKEYUP: u32 = 0x0105;
+    if wparam != usize::from(VK_RETURN) {
+        return;
+    }
+    let down = match message {
+        WM_KEYDOWN | WM_SYSKEYDOWN => true,
+        WM_KEYUP | WM_SYSKEYUP => false,
+        _ => return,
+    };
+    let held = if lparam & (1 << 24) != 0 { &ENTER_NUMPAD_DOWN } else { &ENTER_MAIN_DOWN };
+    held.store(down, Ordering::Relaxed);
+}
+
+/// Both Enters up (the focus went away: their key-up messages may not come).
+fn forget_enters() {
+    ENTER_MAIN_DOWN.store(false, Ordering::Relaxed);
+    ENTER_NUMPAD_DOWN.store(false, Ordering::Relaxed);
+}
+
+/// `VK_RETURN` held is the keypad's Enter: it is down and the main one is not.
+fn numpad_enter_held() -> bool {
+    enter_is_numpad(ENTER_MAIN_DOWN.load(Ordering::Relaxed), ENTER_NUMPAD_DOWN.load(Ordering::Relaxed))
+}
+
+fn enter_is_numpad(main: bool, numpad: bool) -> bool {
+    numpad && !main
+}
+
+/// A held virtual key as the title's key table names it: `VK_RETURN` of the
+/// keypad is `KEY_NUMPADENTER`, every other key its virtual key.
+fn table_key(vk: u8, numpad_enter: bool) -> u8 {
+    if vk == VK_RETURN && numpad_enter { KEY_NUMPADENTER } else { vk }
 }
 
 /// One key held down: scan code (0xE0xx when extended), character, key.
@@ -535,6 +669,15 @@ fn menu_poll_state(pads: &[Option<PadState>; PADS], keys: &[KeyState]) -> (u32, 
 /// the title gets pads at rest and no keys.
 fn menu_input(pads: &[Option<PadState>; PADS], keys: &[KeyState]) -> bool {
     use crate::settings as menu;
+    // The key-mapping page of the title's settings (`crate::keymapscreen`,
+    // `LARP_KEYMAP_SCREEN`): while it captures a key the title gets no input
+    // from this poll.
+    // The keypad's Enter as the table names it (`KEY_NUMPADENTER`): "press a
+    // key" can take it apart from the main Enter.
+    let numpad_enter = numpad_enter_held();
+    if crate::keymapscreen::poll(keys.iter().map(|k| table_key(k.virtual_key, numpad_enter))) {
+        return true;
+    }
     let (held, pad_buttons, raw_vks) = menu_poll_state(pads, keys);
     let pad_pressed = pads.iter().flatten().any(PadState::pressed);
     if pad_pressed || !keys.is_empty() {
@@ -1865,22 +2008,84 @@ mod host {
         }
     }
 
-    /// Keys held down while our process has focus, none without it.
+    /// Keys held down while our process has focus, none without it. A key
+    /// already down when the focus comes back (Alt and Tab of an Alt+Tab, a
+    /// key pressed in another window) is left out until it is released: it
+    /// was not pressed for the title.
     pub(super) fn keys() -> Vec<KeyState> {
+        static HAD_FOCUS: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+        static HELD_AT_FOCUS: std::sync::Mutex<[u64; 4]> = std::sync::Mutex::new([0; 4]);
         if !focused() {
+            HAD_FOCUS.store(false, Ordering::Relaxed);
+            forget_enters();
             return Vec::new();
         }
+        let just_focused = !HAD_FOCUS.swap(true, Ordering::Relaxed);
         // Left/right modifier keys only, as devices report them; no mouse buttons (below 0x08).
-        let held = (0x08..=0xFE_u8)
+        let held: Vec<u8> = (0x08..=0xFE_u8)
             .filter(|vk| !(0x10..=0x12).contains(vk))
             // SAFETY: plain queries.
-            .filter(|&vk| unsafe { GetAsyncKeyState(i32::from(vk)) } < 0);
-        key_states(held)
+            .filter(|&vk| unsafe { GetAsyncKeyState(i32::from(vk)) } < 0)
+            .collect();
+        let mut ignored = HELD_AT_FOCUS.lock().unwrap_or_else(|e| e.into_inner());
+        let kept = keys_after_focus(&held, &mut ignored, just_focused);
+        if just_focused && kept.len() != held.len() {
+            tracing::info!(
+                held_at_focus = %held.iter().filter(|vk| !kept.contains(vk)).map(|vk| format!("{vk:#04x}")).collect::<Vec<_>>().join(","),
+                "input: keys already down when the focus came back are left out until released (Alt+Tab back)"
+            );
+        }
+        key_states(kept.into_iter())
+    }
+
+    /// The keys to give the title: `held` now, less those already down when
+    /// the focus came back (`ignored`, a set of virtual keys, filled at
+    /// `just_focused`), each until it is released.
+    pub(super) fn keys_after_focus(held: &[u8], ignored: &mut [u64; 4], just_focused: bool) -> Vec<u8> {
+        let bit = |vk: u8| (usize::from(vk) / 64, 1u64 << (vk % 64));
+        if just_focused {
+            *ignored = [0; 4];
+            for &vk in held {
+                let (w, b) = bit(vk);
+                ignored[w] |= b;
+            }
+        }
+        // A key no longer held is no longer ignored.
+        let mut still = [0u64; 4];
+        for &vk in held {
+            let (w, b) = bit(vk);
+            still[w] |= b;
+        }
+        for (i, s) in ignored.iter_mut().zip(still) {
+            *i &= s;
+        }
+        held.iter().copied().filter(|&vk| {
+            let (w, b) = bit(vk);
+            ignored[w] & b == 0
+        }).collect()
     }
 
     #[cfg(test)]
     mod tests {
         use super::*;
+
+        /// Keys down when the focus comes back (Alt, Tab) are left out until
+        /// released; a key pressed afterwards goes through; a released key
+        /// pressed again goes through.
+        #[test]
+        fn keys_down_at_focus_wait_for_their_release() {
+            let mut ignored = [0u64; 4];
+            assert!(keys_after_focus(&[0xA4, 0x09], &mut ignored, true).is_empty());
+            assert_eq!(keys_after_focus(&[0xA4, 0x09, b'W'], &mut ignored, false), [b'W']);
+            assert_eq!(keys_after_focus(&[0xA4], &mut ignored, false), Vec::<u8>::new());
+            assert_eq!(keys_after_focus(&[0xA4, 0x09], &mut ignored, false), [0x09]);
+            assert_eq!(keys_after_focus(&[], &mut ignored, false), Vec::<u8>::new());
+            assert_eq!(keys_after_focus(&[0xA4], &mut ignored, false), [0xA4]);
+            // No key down at the focus: nothing is held back.
+            let mut none = [0u64; 4];
+            assert_eq!(keys_after_focus(&[], &mut none, true), Vec::<u8>::new());
+            assert_eq!(keys_after_focus(&[0xA4], &mut none, false), [0xA4]);
+        }
 
         #[test]
         fn key_states_preserve_order_and_virtual_keys() {
@@ -1897,13 +2102,35 @@ mod host {
     fn key_states(held: impl Iterator<Item = u8>) -> Vec<KeyState> {
         held.map(|vk| KeyState {
             // SAFETY: plain query.
-            scan_code: unsafe { MapVirtualKeyW(u32::from(vk), MAPVK_VK_TO_VSC_EX) },
+            scan_code: extended_scan(vk, unsafe { MapVirtualKeyW(u32::from(vk), MAPVK_VK_TO_VSC_EX) }, numpad_enter_held()),
             virtual_key: vk,
             // shortcut: no characters (code point 0);
             // the title reads scan codes and virtual keys only.
             ..Default::default()
         })
         .collect()
+    }
+
+    /// With the native keyboard (`LARP_NATIVE_KBM=1`; otherwise the scan code
+    /// as `MapVirtualKeyW` gives it), the scan code with the `0xE0` prefix for
+    /// the keys that only exist extended (the arrows, Insert/Delete, Home/End,
+    /// Page Up/Down, the right Ctrl/Alt, the Windows keys, Apps, Numpad /).
+    /// `MapVirtualKeyW` gives the arrows and the block above them without it
+    /// (the numeric keypad's scan codes), and the title's keyboard (`0x43a1f60`,
+    /// build 1.0.2.1) makes a virtual key 0x21..0x2e whose scan code lacks the
+    /// prefix (`0x43a20a0`: `(scan & 0xe000) == 0xe000`) into the keypad's
+    /// key: the arrows reached the mapper as `KEY_NUMPAD8/2/4/6`. Enter keeps
+    /// the main Enter's code, but the keypad's (`numpad_enter`, from the
+    /// window's messages: [`numpad_enter_held`]) gets the prefix too, as the
+    /// keyboard sends it: the title's `KEY_NUMPADENTER`, not `KEY_RETURN`.
+    pub(super) fn extended_scan(vk: u8, scan: u32, numpad_enter: bool) -> u32 {
+        let extended = matches!(vk, 0x21..=0x28 | 0x2d | 0x2e | 0x5b..=0x5d | 0x6f | 0xa3 | 0xa5)
+            || (vk == VK_RETURN && numpad_enter);
+        if extended && scan & 0xff != 0 && crate::nativekbm::requested() {
+            0xe000 | (scan & 0xff)
+        } else {
+            scan
+        }
     }
 
     /// The foreground window is one of ours (the title's or our fallback).
@@ -1916,6 +2143,36 @@ mod host {
         }
     }
 
+    /// With the native keyboard off (`LARP_NATIVE_KBM` unset, as in the
+    /// tests and on main) the scan code is `MapVirtualKeyW`'s, unchanged.
+    #[cfg(test)]
+    #[test]
+    fn the_scan_code_is_unchanged_without_the_native_keyboard() {
+        // Arrows, Insert, Delete, a Windows key, Numpad /, right Ctrl/Alt, a letter.
+        for vk in [0x25u8, 0x26, 0x27, 0x28, 0x2d, 0x2e, 0x5b, 0x6f, 0xa3, 0xa5, 0x41] {
+            assert_eq!(extended_scan(vk, 0x4b, false), 0x4b, "{vk:#x}");
+        }
+        // The keypad's Enter too.
+        assert_eq!(extended_scan(VK_RETURN, 0x1c, true), 0x1c);
+    }
+
+    /// btb_100's finding: the keypad's Enter needs its own code in the
+    /// rebind. `GetAsyncKeyState` has one `VK_RETURN`; the window's messages
+    /// (lParam bit 24) tell the keypad's apart, and it is `KEY_NUMPADENTER`
+    /// (0xFD) for the key page, the main one `KEY_RETURN` (0x0D).
+    #[cfg(test)]
+    #[test]
+    fn the_keypads_enter_is_its_own_key() {
+        assert!(enter_is_numpad(false, true));
+        assert!(!enter_is_numpad(true, true), "both down: the main Enter");
+        assert!(!enter_is_numpad(true, false));
+        assert!(!enter_is_numpad(false, false));
+        assert_eq!(table_key(VK_RETURN, true), KEY_NUMPADENTER);
+        assert_eq!(table_key(VK_RETURN, false), VK_RETURN);
+        assert_eq!(table_key(b'A', true), b'A');
+        assert_eq!(crate::keymap::parse_key("KEY_NUMPADENTER"), Some(u32::from(KEY_NUMPADENTER)));
+        assert_eq!(crate::keymap::parse_key("KEY_RETURN"), Some(u32::from(VK_RETURN)));
+    }
 }
 
 /// `LARP_TRAINER=1` (off by default): a page shared with a mod menu running inside the title

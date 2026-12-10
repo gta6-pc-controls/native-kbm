@@ -30,6 +30,13 @@ windows-sys = { workspace = true, features = ["Win32_Foundation", "Win32_System_
 [features]
 # Debug-level logs and the debugging switches (frame capture, stack dumps,
 # the host debug layer, scripted keys). Off in a plain release build.
+# Only the input probes (the action probe, larp-hle debug logs and switches,
+# the loader's stack dumps): `larp-hle/probes`, which does NOT enable
+# `larp-gpu/diagnostics`. (Until 09/12 it was `larp-hle/diagnostics`, which
+# did: every draw ran the GPU checks.) The GPU checks of `diagnostics` drop
+# the title to ~1.5 fps (measured 09/12); F7/F8 (frame capture, pass recorder)
+# come with them only. The log's "gpu checks" line says which build ran.
+input-probes = ["larp-hle/probes"]
 diagnostics = [
     "larp-core/diagnostics",
     "larp-gpu/diagnostics",
@@ -41,6 +48,10 @@ diagnostics = [
 # thread names for `tracy-profiler` or `tracy-capture` to read. Off in the
 # release and diag builds.
 tracy = ["larp-tracy/tracy"]
+# The fork's public build (`profile.rs`): keyboard and mouse native and the
+# probes off by default, `Larp\nossa.ini` for the player's own switches. Without
+# it no default is set and no file is read.
+nossa = []
 # NVIDIA's Aftermath on Windows (`larp-gpu` `aftermath.rs`, `LARP_AFTERMATH`): built only
 # when asked for (`--features aftermath`).
 aftermath = ["larp-hle/aftermath"]

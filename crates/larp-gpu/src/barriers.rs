@@ -975,6 +975,10 @@ impl Wait {
 /// Records the wait `wait` of the layer's own into `list`: its global
 /// barrier ([`Wait::global`]).
 pub(crate) fn wait(list: &HostList, wait: Wait) {
+    crate::barrierrank::add(
+        if wait == Wait::ClampAfter { crate::barrierrank::N::WaitClamp } else { crate::barrierrank::N::WaitCopy },
+        1,
+    );
     list.noted_barrier();
     #[cfg(feature = "diagnostics")]
     {
@@ -1031,10 +1035,31 @@ pub(crate) fn title_groups(list: &HostList, count: u32, groups: *const u8) -> bo
     thread_local! {
         static READ: std::cell::RefCell<Read> = Default::default();
     }
+    thread_local! {
+        static RECORDED: std::cell::RefCell<Vec<Texture>> = Default::default();
+    }
     READ.with_borrow_mut(|read| {
         self::read(count, groups, read);
         read.widen();
         read.host_access();
+        // The card's ranking: what the call holds, by phase
+        // (`crate::barrierrank`).
+        if crate::barrierrank::on() {
+            count_call(read);
+        }
+        // The switches' cuts (`crate::barrierswitch`): what is recorded.
+        let (read_read, dedupe) = (crate::barrierswitch::read_read(), crate::barrierswitch::dedupe());
+        let mut recorded_textures = RECORDED.take();
+        recorded_textures.clear();
+        let off = cut(&mut read.kept, &read.textures, &mut recorded_textures, read_read, dedupe);
+        if off != [0, 0] {
+            use crate::barrierrank::{N, add};
+            add(N::OffReadRead, u64::from(off[0]));
+            add(N::OffDuplicate, u64::from(off[1]));
+            if read.kept.is_empty() && recorded_textures.is_empty() {
+                add(N::OffCalls, 1);
+            }
+        }
         #[cfg(feature = "diagnostics")]
         list.note_op(|| {
             let recorded = if read.kept.is_empty() && read.textures.is_empty() {
@@ -1058,16 +1083,20 @@ pub(crate) fn title_groups(list: &HostList, count: u32, groups: *const u8) -> bo
         for (_, at, twin, sub) in read.twins.iter().filter(|t| !t.0) {
             list.twin_out(&read.copies[*at], twin, *sub);
         }
-        if !(read.kept.is_empty() && read.textures.is_empty()) {
+        if !(read.kept.is_empty() && recorded_textures.is_empty()) {
             if !read.kept.is_empty() {
                 list.noted_barrier();
             }
             #[cfg(feature = "diagnostics")]
             crate::passes::by(stats::SITE_TITLE);
-            record(&list.list7, &read.kept, &read.textures);
+            record(&list.list7, &read.kept, &recorded_textures);
             #[cfg(feature = "diagnostics")]
             recorded(list, stats::SITE_TITLE);
+        } else {
+            crate::barrierrank::add(crate::barrierrank::N::Empty, 1);
         }
+        recorded_textures.clear();
+        RECORDED.set(recorded_textures);
         for (_, at, twin, sub) in read.twins.iter().filter(|t| t.0) {
             list.twin_in(&read.copies[*at], twin, *sub);
         }
@@ -1077,6 +1106,86 @@ pub(crate) fn title_groups(list: &HostList, count: u32, groups: *const u8) -> bo
         read.twins.clear();
         read.orders_indirect
     })
+}
+
+/// What a title call holds, counted for its phase (`crate::barrierrank`):
+/// its global barriers by what they order and repeats among them, the
+/// entries dropped, its texture barriers by whether they change the layout,
+/// and the copies to and from depth textures' twins around it.
+fn count_call(read: &Read) {
+    use crate::barrierrank::{N, Order, order, reads_only};
+    crate::barrierrank::note(|c| {
+        for (i, g) in read.kept.iter().enumerate() {
+            let n = match order(g) {
+                Order::WriteRead => N::GlobalWriteRead,
+                Order::WriteWrite => N::GlobalWriteWrite,
+                Order::ReadWrite => N::GlobalReadWrite,
+                Order::ReadRead => N::GlobalReadRead,
+                Order::NoAccess => N::GlobalNoAccess,
+                Order::Any => N::GlobalAny,
+            };
+            c[n as usize] += 1;
+            if read.kept[..i].contains(g) {
+                c[N::GlobalDuplicate as usize] += 1;
+            }
+        }
+        c[N::Dropped as usize] += u64::from(read.dropped[0] + read.dropped[1]);
+        for t in &read.textures {
+            if t.layout[0] != t.layout[1] {
+                c[N::TextureLayout as usize] += 1;
+            } else {
+                c[N::TextureSame as usize] += 1;
+                if reads_only(t.access[0]) && reads_only(t.access[1]) {
+                    c[N::TextureSameReadRead as usize] += 1;
+                }
+            }
+        }
+        for t in &read.twins {
+            c[if t.0 { N::TwinIn } else { N::TwinOut } as usize] += 1;
+        }
+    });
+}
+
+/// The switches' cuts of a title call (`crate::barrierswitch`): with
+/// `read_read`, the global barriers of reads before and after taken out of
+/// `kept`, and of `textures` those keeping their layout with reads on both
+/// sides (and no flags) left out of `recorded`; with `dedupe`, a global
+/// barrier equal to one before it taken out of `kept`. `recorded` gets the
+/// textures to record. How many were taken out: read and read, duplicates.
+pub(crate) fn cut(
+    kept: &mut Vec<Global>,
+    textures: &[Texture],
+    recorded: &mut Vec<Texture>,
+    read_read: bool,
+    dedupe: bool,
+) -> [u32; 2] {
+    use crate::barrierrank::{Order, order, reads_only};
+    let mut off = [0u32; 2];
+    if read_read {
+        let before = kept.len();
+        kept.retain(|g| order(g) != Order::ReadRead);
+        off[0] += (before - kept.len()) as u32;
+    }
+    if dedupe {
+        let mut i = 0;
+        while i < kept.len() {
+            if kept[..i].contains(&kept[i]) {
+                kept.remove(i);
+                off[1] += 1;
+            } else {
+                i += 1;
+            }
+        }
+    }
+    for t in textures {
+        let idle = t.layout[0] == t.layout[1] && t.flags == 0 && reads_only(t.access[0]) && reads_only(t.access[1]);
+        if read_read && idle {
+            off[0] += 1;
+        } else {
+            recorded.push(*t);
+        }
+    }
+    off
 }
 
 /// A legacy transition of the title's (`ResourceBarrier`) of title texture
@@ -1102,6 +1211,7 @@ pub(crate) fn title_transition(list: &HostList, resource: usize, subresource: u3
 /// The title's wait for earlier work (pipeline sync 0x420) on `list`: a
 /// global barrier ALL / COMMON to ALL / COMMON.
 pub(crate) fn sync_wait(list: &HostList) {
+    crate::barrierrank::add(crate::barrierrank::N::SyncFull, 1);
     list.noted_barrier();
     #[cfg(feature = "diagnostics")]
     crate::passes::by(stats::SITE_SYNC);
@@ -1623,6 +1733,67 @@ pub(crate) mod stats {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn texture(layout: [u32; 2], access: [u32; 2], flags: u32) -> Texture {
+        Texture { sync: [SYNC_ALL, SYNC_ALL], access, layout, resource: std::ptr::null_mut(), sub: WHOLE, flags }
+    }
+
+    const UAV: u32 = ACCESS_UNORDERED_ACCESS;
+    const SRV: u32 = ACCESS_SHADER_RESOURCE;
+    const ARGS: u32 = ACCESS_INDIRECT_ARGUMENT;
+
+    fn g(sync: [u32; 2], access: [u32; 2]) -> Global {
+        Global { sync, access }
+    }
+
+    #[test]
+    fn the_switches_cut_only_what_orders_nothing() {
+        let cs = [SYNC_COMPUTE_SHADING, SYNC_COMPUTE_SHADING];
+        let kept = vec![
+            g(cs, [UAV, SRV]),               // a write before a read: kept
+            g(cs, [SRV, SRV | ARGS]),        // reads and reads: cut
+            g(cs, [UAV, SRV]),               // a repeat: cut by the dedupe
+            g(cs, [SRV, UAV]),               // a read before a write: kept
+            FULL,                            // any access: kept
+            g(cs, [ACCESS_NO_ACCESS, SRV]),  // NO_ACCESS: kept
+            g([SYNC_ALL, SYNC_EXECUTE_INDIRECT], [SRV, ARGS | SRV]), // reads: cut
+        ];
+        let textures = [
+            texture([LAYOUT_GENERIC_READ, LAYOUT_GENERIC_READ], [SRV, SRV], 0),   // cut
+            texture([LAYOUT_UNORDERED_ACCESS, LAYOUT_GENERIC_READ], [UAV, SRV], 0), // a layout change: kept
+            texture([LAYOUT_GENERIC_READ, LAYOUT_GENERIC_READ], [SRV, SRV], 1),   // flags: kept
+            texture([LAYOUT_UNORDERED_ACCESS, LAYOUT_UNORDERED_ACCESS], [UAV, UAV], 0), // writes: kept
+            texture([LAYOUT_COMMON, LAYOUT_COMMON], [ACCESS_COMMON, SRV], 0),     // any access: kept
+        ];
+
+        // Off: everything as it was.
+        let (mut k, mut t) = (kept.clone(), Vec::new());
+        assert_eq!(cut(&mut k, &textures, &mut t, false, false), [0, 0]);
+        assert_eq!(k, kept);
+        assert_eq!(t.len(), textures.len());
+
+        // Read and read.
+        let (mut k, mut t) = (kept.clone(), Vec::new());
+        assert_eq!(cut(&mut k, &textures, &mut t, true, false), [3, 0]);
+        assert_eq!(k, vec![kept[0], kept[2], kept[3], kept[4], kept[5]]);
+        assert_eq!(t.len(), 4);
+        assert!(t.iter().all(|t| !(t.layout[0] == t.layout[1] && t.access == [SRV, SRV] && t.flags == 0)));
+
+        // Repeats.
+        let (mut k, mut t) = (kept.clone(), Vec::new());
+        assert_eq!(cut(&mut k, &textures, &mut t, false, true), [0, 1]);
+        assert_eq!(k, vec![kept[0], kept[1], kept[3], kept[4], kept[5], kept[6]]);
+        assert_eq!(t.len(), textures.len());
+
+        // Both, and every barrier that orders something is still there once.
+        let (mut k, mut t) = (kept.clone(), Vec::new());
+        assert_eq!(cut(&mut k, &textures, &mut t, true, true), [3, 1]);
+        assert_eq!(k, vec![kept[0], kept[3], kept[4], kept[5]]);
+        for x in &kept {
+            let orders = crate::barrierrank::order(x) != crate::barrierrank::Order::ReadRead;
+            assert_eq!(k.contains(x), orders, "{x:?}");
+        }
+    }
 
     #[test]
     fn sync_none_is_kept_only_with_no_access() {

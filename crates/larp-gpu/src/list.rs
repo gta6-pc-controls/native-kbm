@@ -220,6 +220,44 @@ pub(crate) fn host_list<'a>(this: This) -> Option<&'a crate::host::HostList> {
     unsafe { (*this.cast::<List>()).host.as_ref() }
 }
 
+/// The GPU ranking's count of a title call (`crate::cardzones::count`),
+/// made as the call returns: the mark the call took (a draw into another
+/// set of targets) is before it, so it is in the stretch it began.
+struct GpuCount(This, crate::cardzones::Work);
+
+impl Drop for GpuCount {
+    fn drop(&mut self) {
+        if let Some(host) = host_list(self.0) {
+            crate::cardzones::count(host, self.1);
+        }
+    }
+}
+
+/// At a title call of kind `work` into list `this`, with the GPU ranking on
+/// (`LARP_GPU_RANK`; off: one relaxed load): its count when it returns,
+/// and before a barrier or copy under a render phase the list's last mark
+/// was not under, the phase's first mark (`crate::cardzones::phase_edge`).
+#[inline(always)]
+fn gpu_count(this: This, work: crate::cardzones::Work) -> Option<GpuCount> {
+    if !crate::cardzones::rank() {
+        return None;
+    }
+    if matches!(work, crate::cardzones::Work::Barrier | crate::cardzones::Work::Copy) {
+        gpu_edge(this);
+    }
+    Some(GpuCount(this, work))
+}
+
+/// [`gpu_count`]'s phase edge alone, for clears.
+#[inline(always)]
+fn gpu_edge(this: This) {
+    if crate::cardzones::rank()
+        && let Some(host) = host_list(this)
+    {
+        crate::cardzones::phase_edge(host);
+    }
+}
+
 /// All the host lists a closed title list was recorded into, in order: its
 /// earlier parts (cut at its value writes and waits), then its current
 /// one. For a submission that runs them at once, which takes only lists
@@ -945,20 +983,25 @@ extern "system" fn allocator_release(this: This) -> u32 {
 }
 /// Nothing is recorded, so there is nothing to free.
 extern "system" fn allocator_reset(_: This) -> HRESULT {
+    let _rank = crate::cmdrank::call(crate::cmdrank::Row::AllocatorReset);
     S_OK
 }
 
 extern "system" fn list_query(this: This, iid: *const Iid, out: *mut This) -> HRESULT {
+    let _rank = crate::cmdrank::call(crate::cmdrank::Row::ListQueryInterface);
     object::answer(LIST, iid, object::is(iid, &LIST_IIDS).then_some(this), out)
 }
 extern "system" fn list_release(this: This) -> u32 {
+    let _rank = crate::cmdrank::call(crate::cmdrank::Row::ListRelease);
     object::release_boxed::<List>(this)
 }
 extern "system" fn list_type(this: This) -> u32 {
+    let _rank = crate::cmdrank::call(crate::cmdrank::Row::ListGetType);
     // SAFETY: `this` is one of our lists.
     unsafe { (*this.cast::<List>()).kind }
 }
 extern "system" fn close(this: This) -> HRESULT {
+    let _rank = crate::cmdrank::call(crate::cmdrank::Row::ListClose);
     let _zone = larp_tracy::zone!("list: close");
     if let Some(host) = host_list(this) {
         crate::descriptor::host::clear_list_memo(std::ptr::from_ref(host) as usize);
@@ -967,6 +1010,11 @@ extern "system" fn close(this: This) -> HRESULT {
     S_OK
 }
 extern "system" fn reset(this: This, allocator: This, pipeline: This) -> HRESULT {
+    let _rank = crate::cmdrank::call(crate::cmdrank::Row::ListReset);
+    reset_body(this, allocator, pipeline)
+}
+/// [`reset`] and [`reset_x`]: one call of the title each (`crate::cmdrank`).
+fn reset_body(this: This, allocator: This, pipeline: This) -> HRESULT {
     if allocator.is_null() {
         return E_INVALIDARG;
     }
@@ -1085,10 +1133,18 @@ const UAV_BARRIER: Barrier = Barrier {
 
 /// Returns the console's barrier "actions" (none).
 extern "system" fn barrier(this: This, count: u32, barriers: *const Barrier) -> u32 {
+    let _rank = crate::cmdrank::call(crate::cmdrank::Row::ListResourceBarrier);
+    let _gpu = gpu_count(this, crate::cardzones::Work::Barrier);
     let _zone = larp_tracy::zone_fine!("list: barrier");
     if let Some(list) = host_list(this)
         && !barriers.is_null()
     {
+        if crate::barrierrank::on() {
+            use crate::barrierrank::{N, add};
+            add(N::Calls, 1);
+            add(N::Legacy, 1);
+            add(N::BackToBack, u64::from(crate::barrierrank::back_to_back(list)));
+        }
         // SAFETY: the title passes `count` barriers.
         let barriers = unsafe { std::slice::from_raw_parts(barriers, count as usize) };
         let mut host: Vec<Barrier> = barriers
@@ -1101,6 +1157,7 @@ extern "system" fn barrier(this: This, count: u32, barriers: *const Barrier) -> 
             b.kind != 1 && !b.first.is_null() && crate::resource::buffer_bytes(b.first).is_some()
         }) {
             host.push(UAV_BARRIER);
+            crate::barrierrank::add(crate::barrierrank::N::LegacyBufferWait, 1);
             #[cfg(feature = "diagnostics")]
             crate::copystat::add(crate::copystat::C::WaitsForBuffers, 1);
         }
@@ -1254,6 +1311,8 @@ extern "system" fn copy_buffer_region(
     src_offset: u64,
     len: u64,
 ) {
+    let _rank = crate::cmdrank::call(crate::cmdrank::Row::ListCopyBufferRegion);
+    let _gpu = gpu_count(this, crate::cardzones::Work::Copy);
     let _zone = larp_tracy::zone_fine!("list: copy buffer region");
     if let Some(list) = host_list(this)
         && let Some(to) = buffer_range(dst, dst_offset, len)
@@ -1280,6 +1339,12 @@ fn unlike(dst: This, src: This) -> bool {
 }
 
 extern "system" fn copy_resource(this: This, dst: This, src: This) {
+    let _rank = crate::cmdrank::call(crate::cmdrank::Row::ListCopyResource);
+    let _gpu = gpu_count(this, crate::cardzones::Work::Copy);
+    copy_resource_body(this, dst, src);
+}
+/// [`copy_resource`] and [`copy_resource_x`]: one call of the title each (`crate::cmdrank`).
+fn copy_resource_body(this: This, dst: This, src: This) {
     let _zone = larp_tracy::zone_fine!("list: copy resource");
     let Some(list) = host_list(this) else {
         return;
@@ -1314,7 +1379,9 @@ extern "system" fn copy_resource(this: This, dst: This, src: This) {
 }
 
 extern "system" fn copy_resource_x(this: This, dst: This, src: This, _flags: u32) {
-    copy_resource(this, dst, src);
+    let _rank = crate::cmdrank::call(crate::cmdrank::Row::ListCopyResourceX);
+    let _gpu = gpu_count(this, crate::cardzones::Work::Copy);
+    copy_resource_body(this, dst, src);
 }
 
 /// A copy location as titles pass it, laid out as the host's: a resource,
@@ -1331,6 +1398,21 @@ pub(crate) struct CopyLocation {
 /// buffer filled at submission. Texture to buffer (read back) is not done
 /// yet.
 extern "system" fn copy_texture_region(
+    this: This,
+    dst: *const CopyLocation,
+    x: u32,
+    y: u32,
+    z: u32,
+    src: *const CopyLocation,
+    source_box: *const [u32; 6],
+) {
+    let _rank = crate::cmdrank::call(crate::cmdrank::Row::ListCopyTextureRegion);
+    let _gpu = gpu_count(this, crate::cardzones::Work::Copy);
+    copy_texture_region_body(this, dst, x, y, z, src, source_box);
+}
+/// [`copy_texture_region`] and [`copy_texture_region_x`]: one call of the
+/// title each (`crate::cmdrank`).
+fn copy_texture_region_body(
     this: This,
     dst: *const CopyLocation,
     x: u32,
@@ -1677,7 +1759,9 @@ extern "system" fn copy_texture_region_x(
     source_box: *const [u32; 6],
     _flags: u32,
 ) {
-    copy_texture_region(this, dst, x, y, z, src, source_box);
+    let _rank = crate::cmdrank::call(crate::cmdrank::Row::ListCopyTextureRegionX);
+    let _gpu = gpu_count(this, crate::cardzones::Work::Copy);
+    copy_texture_region_body(this, dst, x, y, z, src, source_box);
 }
 
 extern "system" fn resolve(
@@ -1688,6 +1772,8 @@ extern "system" fn resolve(
     src_sub: u32,
     format: u32,
 ) {
+    let _rank = crate::cmdrank::call(crate::cmdrank::Row::ListResolveSubresource);
+    let _gpu = gpu_count(this, crate::cardzones::Work::Copy);
     let _zone = larp_tracy::zone_fine!("list: resolve");
     if let Some(list) = host_list(this)
         && let (Some(to), Some(from)) = (
@@ -1757,6 +1843,8 @@ extern "system" fn clear_rtv(
     count: u32,
     rects: *const Rect,
 ) {
+    let _rank = crate::cmdrank::call(crate::cmdrank::Row::ListClearRenderTargetView);
+    gpu_edge(this);
     let _zone = larp_tracy::zone_fine!("list: clear");
     let (Some(list), Some(record)) = (host_list(this), crate::descriptor::rtv_record(handle))
     else {
@@ -1807,6 +1895,8 @@ extern "system" fn clear_dsv(
     count: u32,
     rects: *const Rect,
 ) {
+    let _rank = crate::cmdrank::call(crate::cmdrank::Row::ListClearDepthStencilView);
+    gpu_edge(this);
     let _zone = larp_tracy::zone_fine!("list: clear");
     use windows::Win32::Graphics::Direct3D12::D3D12_CLEAR_FLAGS;
     let (Some(list), Some(record)) = (host_list(this), crate::descriptor::dsv_record(handle))
@@ -1852,6 +1942,8 @@ extern "system" fn clear_dsv(
 /// `CopyMemoryToMemoryX(destination, source, size, flags)`: GPU addresses
 /// are title memory, copied at submission like buffer copies (if mapped).
 extern "system" fn copy_memory(this: This, dst: u64, src: u64, len: u64, _flags: u32) {
+    let _rank = crate::cmdrank::call(crate::cmdrank::Row::ListCopyMemoryX);
+    let _gpu = gpu_count(this, crate::cardzones::Work::Copy);
     let _zone = larp_tracy::zone_fine!("list: copy memory");
     if let Some(list) = host_list(this)
         && dst != 0
@@ -1872,6 +1964,7 @@ extern "system" fn copy_memory(this: This, dst: u64, src: u64, len: u64, _flags:
 
 /// `DriverHintX(feature, value)`: no hints for the host.
 extern "system" fn driver_hint(_: This, _feature: u64, _value: u64) -> u64 {
+    let _rank = crate::cmdrank::call(crate::cmdrank::Row::ListDriverHintX);
     0
 }
 
@@ -1920,6 +2013,11 @@ const USE_THREAD_DIMENSIONS: u32 = 1 << 5;
 /// dispatches this way). Of them [`USE_THREAD_DIMENSIONS`] is followed;
 /// bit 15, waves of 32 lanes, is the program's own.
 extern "system" fn dispatch_x(this: This, x: u32, y: u32, z: u32, flags: u32) {
+    let _rank = crate::cmdrank::call(crate::cmdrank::Row::ListDispatchX);
+    if crate::ablation::dropping() {
+        return;
+    }
+    let _gpu = gpu_count(this, crate::cardzones::Work::Dispatch);
     let _zone = larp_tracy::zone_fine!("list: dispatch");
     #[cfg(feature = "diagnostics")]
     {
@@ -1931,6 +2029,7 @@ extern "system" fn dispatch_x(this: This, x: u32, y: u32, z: u32, flags: u32) {
 /// `BeginQuery(heap, type, index)`: an occlusion query runs on the host
 /// (`crate::query`).
 extern "system" fn begin_query(this: This, heap: This, kind: u32, index: u32) {
+    let _rank = crate::cmdrank::call(crate::cmdrank::Row::ListBeginQuery);
     if let Some(host) = host_list(this) {
         crate::query::begin(host, heap, kind, index);
     }
@@ -1938,6 +2037,7 @@ extern "system" fn begin_query(this: This, heap: This, kind: u32, index: u32) {
 
 /// `EndQuery(heap, type, index)`, likewise.
 extern "system" fn end_query(this: This, heap: This, kind: u32, index: u32) {
+    let _rank = crate::cmdrank::call(crate::cmdrank::Row::ListEndQuery);
     if let Some(host) = host_list(this) {
         crate::query::end(host, heap, kind, index);
     }
@@ -1964,6 +2064,7 @@ extern "system" fn resolve_queries(
     buffer: This,
     offset: u64,
 ) {
+    let _rank = crate::cmdrank::call(crate::cmdrank::Row::ListResolveQueryData);
     let _zone = larp_tracy::zone_fine!("list: resolve queries");
     use crate::query::{BINARY_OCCLUSION as BINARY, OCCLUSION, PIPELINE_STATISTICS, TIMESTAMP};
     let Some((data, size)) = crate::resource::buffer_bytes(buffer) else {
@@ -2016,6 +2117,7 @@ static ALLOCATOR_FUNCTIONS: Table<24> = {
 };
 
 extern "system" fn set_pipeline(this: This, pipeline: This) {
+    let _rank = crate::cmdrank::call(crate::cmdrank::Row::ListSetPipelineState);
     let _zone = larp_tracy::zone_fine!("list: set pipeline");
     crate::pipeline::bound(pipeline);
     with_state(this, |_, state| state.set_pipeline(pipeline));
@@ -2029,6 +2131,7 @@ extern "system" fn set_pipeline(this: This, pipeline: This) {
 /// uses barriers). The cache action records nothing (the host's barriers
 /// make memory visible).
 extern "system" fn sync_cache(this: This, flags: u32, control: u32, _address: u64, _size: u64) {
+    let _rank = crate::cmdrank::call(crate::cmdrank::Row::ListPipelineSyncCacheX);
     #[cfg(feature = "diagnostics")]
     if let Some(list) = host_list(this) {
         crate::barriers::sync_seen(list, true, flags, control, "nothing recorded");
@@ -2039,6 +2142,7 @@ extern "system" fn sync_cache(this: This, flags: u32, control: u32, _address: u6
 /// The wait for earlier work of the pipeline syncs ([`sync_cache`]): a
 /// global barrier ALL / COMMON to ALL / COMMON (`crate::barriers::sync_wait`).
 extern "system" fn sync_wait(this: This, flags: u32, control: u32, _address: u64, _size: u64) {
+    let _rank = crate::cmdrank::call(crate::cmdrank::Row::ListPipelineSyncWaitX);
     if !this.is_null() {
         // SAFETY: the title passes one of our lists.
         unsafe { &*this.cast::<List>() }.syncs.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
@@ -2056,7 +2160,8 @@ extern "system" fn sync_wait(this: This, flags: u32, control: u32, _address: u64
 /// Reset with console flags `(allocator, pipeline, flags)`; the flags only
 /// tune the console's command memory.
 extern "system" fn reset_x(this: This, allocator: This, pipeline: This, _flags: u32) -> HRESULT {
-    reset(this, allocator, pipeline)
+    let _rank = crate::cmdrank::call(crate::cmdrank::Row::ListResetX);
+    reset_body(this, allocator, pipeline)
 }
 
 /// Newer lists' 0x4a0 `(size, alignment) -> pointer`: memory the list
@@ -2068,6 +2173,7 @@ extern "system" fn reset_x(this: This, allocator: This, pipeline: This, _flags: 
 /// its range, and a root view bound inside it takes the block's bytes
 /// (`crate::draw::State::upload_block`).
 extern "system" fn allocate_upload(this: This, size: u32, alignment: u32) -> *mut u8 {
+    let _rank = crate::cmdrank::call(crate::cmdrank::Row::ListAllocateUploadX);
     let _zone = larp_tracy::zone_fine!("list: allocate upload");
     // (both 32 bits wide: the upper halves of their registers are not the title's)
     let (size, align) = (u64::from(size), (alignment as usize).max(16));
@@ -2091,8 +2197,20 @@ extern "system" fn allocate_upload(this: This, size: u32, alignment: u32) -> *mu
 
 /// Draw state the host has no use for (root signatures: ours come with
 /// the pipeline; depth order and shading rate hints): any arguments,
-/// nothing returned.
-extern "system" fn ignored_state(_: This) {}
+/// nothing returned. One per method, for the command ranking's counts
+/// (`crate::cmdrank`).
+extern "system" fn ignored_compute_root_signature(_: This) {
+    let _rank = crate::cmdrank::call(crate::cmdrank::Row::ListSetComputeRootSignature);
+}
+extern "system" fn ignored_graphics_root_signature(_: This) {
+    let _rank = crate::cmdrank::call(crate::cmdrank::Row::ListSetGraphicsRootSignature);
+}
+extern "system" fn ignored_depth_order(_: This) {
+    let _rank = crate::cmdrank::call(crate::cmdrank::Row::ListSetPixelShaderDepthOrderX);
+}
+extern "system" fn ignored_shading_rate(_: This) {
+    let _rank = crate::cmdrank::call(crate::cmdrank::Row::ListRSSetShadingRate);
+}
 
 /// The title's draw state (decision 0007, step 3), kept for its draws or
 /// set on the host list at once. Without a host GPU these do nothing.
@@ -2112,6 +2230,7 @@ mod state {
     }
 
     pub(super) extern "system" fn topology(this: This, topology: u32) {
+        let _rank = crate::cmdrank::call(crate::cmdrank::Row::ListIASetPrimitiveTopology);
         with_state(this, |list, s| s.set_topology(list, topology));
     }
     pub(super) extern "system" fn viewports(
@@ -2119,40 +2238,50 @@ mod state {
         count: u32,
         viewports: *const D3D12_VIEWPORT,
     ) {
+        let _rank = crate::cmdrank::call(crate::cmdrank::Row::ListRSSetViewports);
         // (Through the draw state, which keeps them for the host list
         // that continues this one after a cut: `State::replay`.)
         with_state(this, |list, s| s.set_viewports(list, items(viewports, count)));
     }
     pub(super) extern "system" fn scissors(this: This, count: u32, rects: *const RECT) {
+        let _rank = crate::cmdrank::call(crate::cmdrank::Row::ListRSSetScissorRects);
         with_state(this, |list, s| s.set_scissors(list, items(rects, count)));
     }
     pub(super) extern "system" fn blend_factor(this: This, factor: *const [f32; 4]) {
+        let _rank = crate::cmdrank::call(crate::cmdrank::Row::ListOMSetBlendFactor);
         with_state(this, |list, s| {
             // SAFETY: the title passes four floats or null.
             s.set_blend_factor(list, unsafe { factor.as_ref() })
         });
     }
     pub(super) extern "system" fn stencil_ref(this: This, reference: u32) {
+        let _rank = crate::cmdrank::call(crate::cmdrank::Row::ListOMSetStencilRef);
         with_state(this, |list, s| s.set_stencil_ref(list, reference));
     }
     pub(super) extern "system" fn depth_bounds(this: This, min: f32, max: f32) {
+        let _rank = crate::cmdrank::call(crate::cmdrank::Row::ListOMSetDepthBounds);
         with_state(this, |list, s| s.set_depth_bounds(list, min, max));
     }
     pub(super) extern "system" fn quad_mask(this: This, mask: u64) {
+        let _rank = crate::cmdrank::call(crate::cmdrank::Row::ListSetQuadSampleMaskX);
         with_state(this, |_, s| s.set_quad_mask(mask));
     }
     pub(super) extern "system" fn heaps(this: This, count: u32, heaps: *const This) {
+        let _rank = crate::cmdrank::call(crate::cmdrank::Row::ListSetDescriptorHeaps);
         with_state(this, |_, s| s.set_heaps(items(heaps, count)));
     }
     pub(super) extern "system" fn compute_table(this: This, slot: u32, handle: u64) {
+        let _rank = crate::cmdrank::call(crate::cmdrank::Row::ListSetComputeRootDescriptorTable);
         let _zone = larp_tracy::zone_fine!("list: table");
         with_state(this, |_, s| s.set_table(true, slot, handle));
     }
     pub(super) extern "system" fn graphics_table(this: This, slot: u32, handle: u64) {
+        let _rank = crate::cmdrank::call(crate::cmdrank::Row::ListSetGraphicsRootDescriptorTable);
         let _zone = larp_tracy::zone_fine!("list: table");
         with_state(this, |_, s| s.set_table(false, slot, handle));
     }
     pub(super) extern "system" fn compute_constant(this: This, slot: u32, value: u32, offset: u32) {
+        let _rank = crate::cmdrank::call(crate::cmdrank::Row::ListSetComputeRoot32BitConstant);
         with_state(this, |_, s| s.set_constants(true, slot, &[value], offset));
     }
     pub(super) extern "system" fn graphics_constant(
@@ -2161,6 +2290,7 @@ mod state {
         value: u32,
         offset: u32,
     ) {
+        let _rank = crate::cmdrank::call(crate::cmdrank::Row::ListSetGraphicsRoot32BitConstant);
         with_state(this, |_, s| s.set_constants(false, slot, &[value], offset));
     }
     pub(super) extern "system" fn compute_constants(
@@ -2170,6 +2300,7 @@ mod state {
         values: *const u32,
         offset: u32,
     ) {
+        let _rank = crate::cmdrank::call(crate::cmdrank::Row::ListSetComputeRoot32BitConstants);
         let _zone = larp_tracy::zone_fine!("list: constants");
         with_state(this, |_, s| {
             s.set_constants(true, slot, items(values, count), offset)
@@ -2182,6 +2313,7 @@ mod state {
         values: *const u32,
         offset: u32,
     ) {
+        let _rank = crate::cmdrank::call(crate::cmdrank::Row::ListSetGraphicsRoot32BitConstants);
         let _zone = larp_tracy::zone_fine!("list: constants");
         with_state(this, |_, s| {
             s.set_constants(false, slot, items(values, count), offset)
@@ -2189,12 +2321,14 @@ mod state {
     }
     /// Root constant buffer, shader resource and unordered access views.
     pub(super) extern "system" fn compute_view(this: This, slot: u32, address: u64) {
+        let _rank = crate::cmdrank::call(crate::cmdrank::Row::ListSetComputeRootConstantBufferView);
         let _zone = larp_tracy::zone_fine!("list: root view");
         #[cfg(feature = "diagnostics")]
         crate::writers::view(true, slot, address, false);
         with_state(this, |_, s| s.set_view(true, slot, address, 0));
     }
     pub(super) extern "system" fn graphics_view(this: This, slot: u32, address: u64) {
+        let _rank = crate::cmdrank::call(crate::cmdrank::Row::ListSetGraphicsRootConstantBufferView);
         let _zone = larp_tracy::zone_fine!("list: root view");
         #[cfg(feature = "diagnostics")]
         crate::writers::view(false, slot, address, false);
@@ -2219,26 +2353,31 @@ mod state {
     /// their own: bound as the views above, with the size the engine has
     /// for a shader resource view (`crate::rootsize`).
     pub(super) extern "system" fn compute_srv(this: This, slot: u32, address: u64) {
+        let _rank = crate::cmdrank::call(crate::cmdrank::Row::ListSetComputeRootShaderResourceView);
         let _zone = larp_tracy::zone_fine!("list: root view");
         let size = root_size(true, false, slot, address);
         with_state(this, |_, s| s.set_view(true, slot, address, size));
     }
     pub(super) extern "system" fn graphics_srv(this: This, slot: u32, address: u64) {
+        let _rank = crate::cmdrank::call(crate::cmdrank::Row::ListSetGraphicsRootShaderResourceView);
         let _zone = larp_tracy::zone_fine!("list: root view");
         let size = root_size(false, false, slot, address);
         with_state(this, |_, s| s.set_view(false, slot, address, size));
     }
     pub(super) extern "system" fn compute_uav(this: This, slot: u32, address: u64) {
+        let _rank = crate::cmdrank::call(crate::cmdrank::Row::ListSetComputeRootUnorderedAccessView);
         let _zone = larp_tracy::zone_fine!("list: root view");
         let size = root_size(true, true, slot, address);
         with_state(this, |_, s| s.set_view(true, slot, address, size));
     }
     pub(super) extern "system" fn graphics_uav(this: This, slot: u32, address: u64) {
+        let _rank = crate::cmdrank::call(crate::cmdrank::Row::ListSetGraphicsRootUnorderedAccessView);
         let _zone = larp_tracy::zone_fine!("list: root view");
         let size = root_size(false, true, slot, address);
         with_state(this, |_, s| s.set_view(false, slot, address, size));
     }
     pub(super) extern "system" fn index_buffer(this: This, view: *const IndexView) {
+        let _rank = crate::cmdrank::call(crate::cmdrank::Row::ListIASetIndexBuffer);
         let _zone = larp_tracy::zone_fine!("list: index buffer");
         // SAFETY: the title passes a view or null.
         with_state(this, |_, s| s.set_index_buffer(unsafe { view.as_ref() }));
@@ -2249,6 +2388,7 @@ mod state {
         count: u32,
         views: *const VertexView,
     ) {
+        let _rank = crate::cmdrank::call(crate::cmdrank::Row::ListIASetVertexBuffers);
         let _zone = larp_tracy::zone_fine!("list: vertex buffers");
         with_state(this, |_, s| {
             if views.is_null() {
@@ -2267,6 +2407,7 @@ mod state {
         one_range: i32,
         depth: *const u64,
     ) {
+        let _rank = crate::cmdrank::call(crate::cmdrank::Row::ListOMSetRenderTargets);
         let _zone = larp_tracy::zone_fine!("list: targets");
         // A copy of the handles, on the stack up to the eight targets a
         // list sets at most.
@@ -2311,6 +2452,11 @@ mod state {
         first: u32,
         first_instance: u32,
     ) {
+        let _rank = crate::cmdrank::call(crate::cmdrank::Row::ListDrawInstanced);
+        if crate::ablation::dropping() {
+            return;
+        }
+        let _gpu = super::gpu_count(this, crate::cardzones::Work::Draw);
         let _zone = larp_tracy::zone_fine!("list: draw");
         super::count_draw();
         with_state(this, |list, s| {
@@ -2318,6 +2464,11 @@ mod state {
         });
     }
     pub(super) extern "system" fn dispatch(this: This, x: u32, y: u32, z: u32) {
+        let _rank = crate::cmdrank::call(crate::cmdrank::Row::ListDispatch);
+        if crate::ablation::dropping() {
+            return;
+        }
+        let _gpu = super::gpu_count(this, crate::cardzones::Work::Dispatch);
         let _zone = larp_tracy::zone_fine!("list: dispatch");
         super::count_dispatch();
         with_state(this, |list, s| s.dispatch(list, x, y, z, false));
@@ -2330,6 +2481,11 @@ mod state {
     /// `DispatchMesh(x, y, z)` (the PC method of List6); the title's mesh
     /// programs take `x` groups only.
     pub(super) extern "system" fn dispatch_mesh(this: This, x: u32, y: u32, z: u32) {
+        let _rank = crate::cmdrank::call(crate::cmdrank::Row::ListDispatchMesh);
+        if crate::ablation::dropping() {
+            return;
+        }
+        let _gpu = super::gpu_count(this, crate::cardzones::Work::Draw);
         let _zone = larp_tracy::zone_fine!("list: mesh dispatch");
         super::count_draw();
         if y * z != 1 {
@@ -2348,6 +2504,11 @@ mod state {
         indirect: u64,
         _payload: u64,
     ) {
+        let _rank = crate::cmdrank::call(crate::cmdrank::Row::ListDispatchMeshX);
+        if crate::ablation::dropping() {
+            return;
+        }
+        let _gpu = super::gpu_count(this, crate::cardzones::Work::Draw);
         let _zone = larp_tracy::zone_fine!("list: mesh dispatch");
         super::count_draw();
         if indirect != 0 {
@@ -2365,6 +2526,11 @@ mod state {
         base: i32,
         first_instance: u32,
     ) {
+        let _rank = crate::cmdrank::call(crate::cmdrank::Row::ListDrawIndexedInstanced);
+        if crate::ablation::dropping() {
+            return;
+        }
+        let _gpu = super::gpu_count(this, crate::cardzones::Work::Draw);
         let _zone = larp_tracy::zone_fine!("list: draw");
         super::count_draw();
         with_state(this, |list, s| {
@@ -2398,6 +2564,11 @@ extern "system" fn execute_indirect(
     count: This,
     count_offset: u64,
 ) {
+    let _rank = crate::cmdrank::call(crate::cmdrank::Row::ListExecuteIndirect);
+    if crate::ablation::dropping() {
+        return;
+    }
+    let _gpu = gpu_count(this, crate::cardzones::Work::Indirect);
     let _zone = larp_tracy::zone_fine!("list: ExecuteIndirect");
     count_draw();
     let Some((stride, args)) = crate::signature::layout(signature) else {
@@ -2587,6 +2758,7 @@ extern "system" fn wait_value(
     mask: u32,
     _flags: u32,
 ) {
+    let _rank = crate::cmdrank::call(crate::cmdrank::Row::ListWaitValue32X);
     wait_for(this, address, comparison, u64::from(reference), Some(mask));
 }
 extern "system" fn wait_value64(
@@ -2596,6 +2768,7 @@ extern "system" fn wait_value64(
     reference: u64,
     _flags: u32,
 ) {
+    let _rank = crate::cmdrank::call(crate::cmdrank::Row::ListWaitValue64X);
     wait_for(this, address, comparison, reference, None);
 }
 
@@ -2605,6 +2778,8 @@ extern "system" fn wait_value64(
 /// syncs and accesses, the texture barriers on the textures' host copies,
 /// which are in the layouts the title states (`crate::barriers`).
 extern "system" fn barrier_groups(this: This, count: u32, groups: *const u8) {
+    let _rank = crate::cmdrank::call(crate::cmdrank::Row::ListBarrierGroupsX);
+    let _gpu = gpu_count(this, crate::cardzones::Work::Barrier);
     let _zone = larp_tracy::zone_fine!("list: barrier groups");
     // Diagnostics: counted.
     #[cfg(feature = "diagnostics")]
@@ -2614,6 +2789,12 @@ extern "system" fn barrier_groups(this: This, count: u32, groups: *const u8) {
     if count > 0
         && let Some(list) = host_list(this)
     {
+        if crate::barrierrank::on() {
+            use crate::barrierrank::{N, add};
+            add(N::Calls, 1);
+            add(N::Groups, 1);
+            add(N::BackToBack, u64::from(crate::barrierrank::back_to_back(list)));
+        }
         let _orders = crate::barriers::title_groups(list, count, groups);
         #[cfg(feature = "diagnostics")]
         if _orders {
@@ -2635,11 +2816,13 @@ extern "system" fn barrier_groups(this: This, count: u32, groups: *const u8) {
 /// (the clocks a few frames later for its frame statistics, the
 /// watchdog's location markers at a crash).
 extern "system" fn write32(this: This, address: u64, value: u32, _flush: u32, _flags: u32) {
+    let _rank = crate::cmdrank::call(crate::cmdrank::Row::ListWriteValue32X);
     crate::queues::write(crate::queues::WRITE_VALUE32);
     value_written(this, address, u64::from(value));
     write_value(this, address, Written::Value(u64::from(value)), 4);
 }
 extern "system" fn write64(this: This, address: u64, value: u64, _flush: u32, flags: u32) {
+    let _rank = crate::cmdrank::call(crate::cmdrank::Row::ListWriteValue64X);
     const GPU_TIMESTAMP: u32 = 1;
     const SYSTEM_TIMESTAMP: u32 = 2;
     let what = match flags {
@@ -2779,6 +2962,8 @@ extern "system" fn set_marker(
     data: *const std::ffi::c_void,
     size: u32,
 ) {
+    let _rank = crate::cmdrank::call(crate::cmdrank::Row::ListSetMarker);
+    crate::cardzones::title_event(false);
     // SAFETY: caller passes `data` readable for `size` bytes (or null/0) while recording.
     if let Some(decoded) = unsafe {
         crate::pix::decode_marker_ptr(crate::pix::EventKind::SetMarker, metadata, data, size)
@@ -2793,6 +2978,8 @@ extern "system" fn begin_event(
     data: *const std::ffi::c_void,
     size: u32,
 ) {
+    let _rank = crate::cmdrank::call(crate::cmdrank::Row::ListBeginEvent);
+    crate::cardzones::title_event(false);
     // SAFETY: caller passes `data` readable for `size` bytes (or null/0) while recording.
     if let Some(decoded) = unsafe {
         crate::pix::decode_marker_ptr(crate::pix::EventKind::BeginEvent, metadata, data, size)
@@ -2802,6 +2989,8 @@ extern "system" fn begin_event(
 }
 
 extern "system" fn end_event(this: This) {
+    let _rank = crate::cmdrank::call(crate::cmdrank::Row::ListEndEvent);
+    crate::cardzones::title_event(false);
     if crate::pix::enabled() {
         apply_pix_marker(this, crate::pix::DecodedMarker::end_event());
     }
@@ -2813,6 +3002,8 @@ extern "system" fn insert_gpu_marker(
     data: *const std::ffi::c_void,
     size: u32,
 ) {
+    let _rank = crate::cmdrank::call(crate::cmdrank::Row::ListInsertGpuMarkerX);
+    crate::cardzones::title_event(false);
     // SAFETY: caller passes `data` readable for `size` bytes (or null/0) while recording.
     if let Some(decoded) = unsafe { crate::pix::decode_gpu_marker_ptr(opcode, data, size) } {
         apply_pix_marker(this, decoded);
@@ -2820,6 +3011,7 @@ extern "system" fn insert_gpu_marker(
 }
 
 extern "system" fn insert_timing_marker(_this: This, opcode: u8) {
+    let _rank = crate::cmdrank::call(crate::cmdrank::Row::ListInsertTimingMarkerX);
     if crate::pix::enabled() {
         crate::pix::log_timing_marker("list", opcode);
     }
@@ -2851,8 +3043,8 @@ const METHODS: [(usize, *const ()); 55] = [
     (25, set_pipeline as *const ()),              // 0xc8
     (26, barrier as *const ()),                   // 0xd0
     (32, state::heaps as *const ()),              // 0x100
-    (33, ignored_state as *const ()),             // 0x108 compute root signature
-    (34, ignored_state as *const ()),             // 0x110 graphics root signature
+    (33, ignored_compute_root_signature as *const ()), // 0x108 compute root signature
+    (34, ignored_graphics_root_signature as *const ()), // 0x110 graphics root signature
     (35, state::compute_table as *const ()),      // 0x118
     (36, state::graphics_table as *const ()),     // 0x120
     (37, state::compute_constant as *const ()),   // 0x128
@@ -2880,10 +3072,10 @@ const METHODS: [(usize, *const ()); 55] = [
     (70, write64 as *const ()),                   // 0x230
     (71, wait_value as *const ()),                // 0x238, 32 bits
     (72, wait_value64 as *const ()),              // 0x240, 64 bits
-    (73, ignored_state as *const ()),             // 0x248 pixel shader depth order
+    (73, ignored_depth_order as *const ()),       // 0x248 pixel shader depth order
     (83, copy_texture_region_x as *const ()),     // 0x298
     (84, copy_resource_x as *const ()),           // 0x2a0
-    (124, ignored_state as *const ()),            // 0x3e0 shading rate
+    (124, ignored_shading_rate as *const ()),     // 0x3e0 shading rate
     (127, state::dispatch_mesh as *const ()),     // 0x3f8 mesh dispatch
 ];
 /// The rest of [`METHODS`], kept apart only to stay readable.
