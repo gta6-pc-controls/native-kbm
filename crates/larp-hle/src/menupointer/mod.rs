@@ -1304,17 +1304,26 @@ unsafe fn tick(base: usize, st: &mut State, root: u64, thread: u32) {
                 } else if on_map {
                     // The map's side bar: the click puts the title's focus on the
                     // item (its focus event is what the map's script answers:
-                    // the blade opens, the blip is shown). The press itself is
-                    // the map's (`crate::mapmouse` turns a click into the map's
-                    // accept on release): accepting here too would do it twice.
+                    // the blade opens, the blip is shown), then does what the
+                    // pad's A does there: the item's selectable gets the message
+                    // its own handler waits for (a category of the legend is
+                    // shown or hidden on the map). Nobody else accepts it:
+                    // `crate::mapmouse` leaves a press on the side bar to this
+                    // module (no click, no pad press on release).
                     // SAFETY: the owner thread.
                     let ok = r.focused == item.widget || focus_native(base, st, r, &item, "click on the map's side bar");
+                    // SAFETY: the owner thread; checked reads, the selectable's own handler.
+                    let (sel, sel_kind) = if ok { selectable_of(base, item.widget) } else { (0, "") };
+                    let accepted = if sel != 0 { hand_message(base, sel, rd::<u32>(sel + 0x98), 0) } else { None };
                     if ok {
                         MAP_SIDE_FOCUS.fetch_add(1, Ordering::Relaxed);
-                        // Then the D-pad right's `MenuOption` to the `drillIn`
-                        // hotkey (opens the item), once the map's script has
-                        // turned that hotkey on for the focused item.
-                        *lock(&DRILL_PENDING) = Some((item.widget, now_us()));
+                        // An item whose A is not taken (it only opens): the
+                        // D-pad right's `MenuOption` to the `drillIn` hotkey,
+                        // once the map's script has turned that hotkey on for
+                        // the focused item.
+                        if map_side_click_drills(accepted) {
+                            *lock(&DRILL_PENDING) = Some((item.widget, now_us()));
+                        }
                     }
                     if log {
                         tracing::info!(
@@ -1322,7 +1331,10 @@ unsafe fn tick(base: usize, st: &mut State, root: u64, thread: u32) {
                             index = item.index,
                             leaf = format_args!("{:#x}", item.leaf),
                             focused = ok,
-                            "menu pointer: map: click on a side-bar item: focus put on it natively (0x232e8a0/0x232ed00), then MenuOption to the drillIn hotkey"
+                            behaviour = format_args!("{sel:#x}"),
+                            behaviour_kind = sel_kind,
+                            accepted = ?accepted,
+                            "menu pointer: map: click on a side-bar item: focus put on it natively (0x232e8a0/0x232ed00), then the pad A's message to its selectable (slot 21); not taken: the screen's Accept (set destination) or, for an item that opens, MenuOption to the drillIn hotkey"
                         );
                     }
                 } else {
@@ -2751,9 +2763,28 @@ pub unsafe fn install(base: usize) {
     }
 }
 
+/// A click on a map side-bar item goes on to the `drillIn` hotkey only when
+/// its own accept was not taken (`Some(2)`: the handler took the message).
+fn map_side_click_drills(accepted: Option<u32>) -> bool {
+    accepted != Some(2)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// 13/12 (VODKA 0.7.0): a click on a legend category of the map's side bar
+    /// only lit it: the accept was left to `crate::mapmouse`, which takes no
+    /// press on the side bar. The click's A is taken by the item now; only an
+    /// item that does not take it (one that only opens) still gets the D-pad
+    /// right's drill-in.
+    #[test]
+    fn a_side_bar_click_drills_in_only_when_its_accept_is_not_taken() {
+        assert!(!map_side_click_drills(Some(2)), "taken: the category shown or hidden, no drill-in");
+        assert!(map_side_click_drills(None), "no selectable");
+        assert!(map_side_click_drills(Some(0)), "not taken");
+        assert!(map_side_click_drills(Some(1)), "passed on");
+    }
 
     #[test]
     fn a_click_just_below_the_settings_tab_bar_hits_its_tab() {

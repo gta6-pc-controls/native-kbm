@@ -76,6 +76,8 @@ pub mod playerstate;
 pub mod prompticons;
 #[cfg(any(test, feature = "probes"))]
 pub mod promptprobe;
+#[cfg(any(test, feature = "probes"))]
+pub mod promptlife;
 pub mod promptrefresh;
 pub mod promptrelayout;
 pub mod promptroute;

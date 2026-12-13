@@ -243,20 +243,28 @@ pub(crate) fn is_main(hash: u32) -> bool {
 
 /// A context's Esc "back": in its own `Actions` (`through_children` false)
 /// or through its child contexts (true). `None` for the game's own contexts.
+///
+/// A script's pad mirror on Esc (`INPUT_SCRIPT_RRIGHT`, the pad's B the
+/// scripts read: `crate::keymap::script_pad_action`) is a "back" only in a
+/// minigame's context (group `Minigame`): 13/12, the safe drill `6603AD5F`
+/// quits on B and Esc opened the pause there; the lock-on, `NoPlayerControl`
+/// and the menus that also list that action keep their own rule.
 fn context_back(ctx: u32, through_children: bool, is_esc_cancel: &impl Fn(u32) -> bool) -> Option<u32> {
     if is_main(ctx) {
         return None;
     }
     let node = TREE.get(&ctx)?;
+    let minigame = context(ctx).is_some_and(|c| c.group == GROUP_MINIGAME);
+    let back = |a: u32| is_esc_cancel(a) && (minigame || !crate::keymap::script_pad_action(a));
     if !through_children {
-        return node.own.iter().copied().find(|&a| is_esc_cancel(a));
+        return node.own.iter().copied().find(|&a| back(a));
     }
     node.children
         .iter()
         .filter(|&&ch| !is_main(ch))
         .filter_map(|ch| EFFECTIVE.get(ch))
         .flat_map(|actions| actions.iter().copied())
-        .find(|&a| is_esc_cancel(a) && !node.disallowed.contains(&a))
+        .find(|&a| back(a) && !node.disallowed.contains(&a))
 }
 
 /// Where Esc goes. `active`: the contexts on now (in the order the reason is
@@ -435,7 +443,7 @@ pub(crate) mod tests {
 
     /// The actions the default key table binds to Esc, the two pauses left
     /// out (what the key table gives the rule; its own tests check this list).
-    pub(crate) const ESC_CANCEL_ACTIONS: [u32; 13] = [
+    pub(crate) const ESC_CANCEL_ACTIONS: [u32; 14] = [
         joaat("INPUT_MINIGAME_QUIT"),
         joaat("INPUT_QUIT"),
         joaat("INPUT_FRONTEND_CANCEL"),
@@ -447,6 +455,7 @@ pub(crate) mod tests {
         joaat("INPUT_FEED_MESSAGE_BACK"),
         joaat("INPUT_FRONTEND_KEYMAPPING_CANCEL"),
         joaat("INPUT_REPLAY_TOGGLE_TIMELINE"),
+        joaat("INPUT_SCRIPT_RRIGHT"),
         0xed3b_b0ff,
         // The desk interaction's exit (pad B; also an own action of `OnFoot`).
         0x514c_df47,
@@ -499,6 +508,29 @@ pub(crate) mod tests {
     fn the_pause_is_not_a_back() {
         for pause in ["INPUT_FRONTEND_PAUSE", "INPUT_FRONTEND_PAUSE_ALTERNATE"] {
             assert!(!ESC_CANCEL_ACTIONS.contains(&joaat(pause)), "{pause}");
+        }
+    }
+
+    /// The safe drill (13/12, VODKA 0.7.0): Esc in its context `6603AD5F` (group
+    /// `Minigame`) is the drill's own B (`INPUT_SCRIPT_RRIGHT`, its quit), not the
+    /// pause; on foot it stays the pause, and the contexts outside the minigames
+    /// that also list that action (lock-on, `NoPlayerControl`) do not take Esc for it.
+    #[test]
+    fn esc_quits_a_minigame_by_its_b_and_stays_the_pause_elsewhere() {
+        let drill = 0x6603_ad5f;
+        let b = joaat("INPUT_SCRIPT_RRIGHT");
+        assert_eq!(route(&[ON_FOOT, drill]), Some(EscCancel { context: drill, action: b }));
+        assert_eq!(route(&[ON_FOOT]), None);
+        // Every context outside the minigames that lists the B as its own action
+        // (taken from the tree, not named by hand) leaves Esc to its other rules.
+        let others: Vec<u32> = TREE
+            .iter()
+            .filter(|(c, n)| n.own.contains(&b) && !context(**c).is_some_and(|x| x.group == GROUP_MINIGAME))
+            .map(|(c, _)| *c)
+            .collect();
+        assert!(!others.is_empty(), "some context outside the minigames lists the B");
+        for other in others {
+            assert_ne!(route(&[ON_FOOT, other]).map(|e| e.action), Some(b), "{other:#x}: not the minigame's B");
         }
     }
 

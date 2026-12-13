@@ -2162,6 +2162,21 @@ fn bump() {
     GENERATION.fetch_add(1, Ordering::Relaxed);
 }
 
+/// A script's pad mirror (`INPUT_SCRIPT_*`, the pad buttons the scripts read in
+/// their minigames): on Esc it is a "back" only in a minigame's context
+/// (`crate::inputrules::esc_route`).
+pub(crate) fn script_pad_action(action: u32) -> bool {
+    static SCRIPT: LazyLock<HashSet<u32>> = LazyLock::new(|| {
+        parse_default(DEFAULT_TSV)
+            .0
+            .iter()
+            .filter(|b| b.action.starts_with("INPUT_SCRIPT_"))
+            .map(|b| b.action_hash)
+            .collect()
+    });
+    SCRIPT.contains(&action)
+}
+
 /// The actions Esc is a "back" of (rule R2, `crate::inputrules::esc_route`):
 /// a binding with `KEY_ESCAPE` that does not reach the mapper as the
 /// pause's 0xE8. From the keys in the mapper ([`bindings_in_mapper`]), so a
@@ -2234,6 +2249,121 @@ mod tests {
             "real conflicts in the default table: {:?}",
             real.iter().map(|c| format!("{} {} x {}", c.key, c.first, c.second)).collect::<Vec<_>>()
         );
+    }
+
+    /// The weapon's flashlight (12/12, VODKA: aiming, the up arrow did not turn it on). The
+    /// title's action is `INPUT_WEAPON_SPECIAL` (`0x733901F3`, own context `AD99AF6E` with the
+    /// weapon actions, pad `PAD_LUP`): with keyboard+mouse the title drew its prompt with the
+    /// pad's icon, "no live binding with a key". The up arrow mirrors only the weapon wheel's
+    /// `HUD_QUICK_SELECT_TOGGLE_FLASHLIGHT` (`632DF0AF`) and is the phone's on foot. Its default
+    /// is the mouse's first side button: the button itself (no route, no alias), mapped only
+    /// with the device's mouse, and no other row has it; the wheel keeps the up arrow.
+    #[test]
+    fn weapon_flashlight_is_on_the_side_button() {
+        const MOUSE_EXTRABTN1: u32 = 0x1003;
+        const KEY_UP: u32 = 0x26;
+        const WEAPON_CONTEXT: u32 = 0xad99_af6e;
+        let (bindings, bad) = parse_default(DEFAULT_TSV);
+        assert!(bad.is_empty(), "{bad:?}");
+        register_routes(&bindings);
+        let find = |id: &str| bindings.iter().find(|b| b.id == id).unwrap_or_else(|| panic!("{id} in the table"));
+        let light = find("INPUT_WEAPON_SPECIAL");
+        assert_eq!(light.action_hash, 0x7339_01f3);
+        assert_eq!(light.keys, [Some(MOUSE_EXTRABTN1), None]);
+        assert_eq!(light.pad, "PAD_LUP");
+        assert_eq!(light.own_contexts, vec![WEAPON_CONTEXT]);
+        assert!(light.route.is_none() && light.prompt_route.is_none(), "on wherever the title lets the action on");
+        assert_eq!(slot_params(light, Some(MOUSE_EXTRABTN1), true), vec![MOUSE_EXTRABTN1]);
+        assert!(slot_params(light, Some(MOUSE_EXTRABTN1), false).is_empty(), "no mapping without the device's mouse");
+        assert_eq!(route_param_with(MOUSE_EXTRABTN1, &[ON_FOOT, WEAPON_CONTEXT], &[], 0), MOUSE_EXTRABTN1);
+        let others: Vec<&str> = bindings
+            .iter()
+            .filter(|b| b.id != light.id && b.keys.contains(&Some(MOUSE_EXTRABTN1)))
+            .map(|b| b.id.as_str())
+            .collect();
+        assert!(others.is_empty(), "the side button is the flashlight's alone: {others:?}");
+        assert_eq!(find("INPUT_HUD_QUICK_SELECT_TOGGLE_FLASHLIGHT").keys, [Some(KEY_UP), None]);
+    }
+
+    /// The safe drill (13/12, VODKA 0.7.0, context `6603AD5F`): the right button was
+    /// `INPUT_SCRIPT_LT` (LT), `INPUT_SCRIPT_RRIGHT` (B, quit) and `INPUT_SCRIPT_RUP` (Y), and the
+    /// mapper gave each press to one binding: the action probe shows RRIGHT's right button fired
+    /// (state 7, value 1: the drill quit) and LT's binding of the same button held at state 3,
+    /// value 0, while RT, alone on the left button, fired. B is now Esc (the player's choice; rule R2
+    /// takes it as the minigame's back, `crate::inputrules::esc_route`) and Backspace (the pad source of
+    /// `MINIGAME_QUIT` and `FRONTEND_CANCEL`, Backspace's actions there: the same button) and Y is
+    /// E (the pad Y's key on foot). The rule: two script actions with an own context in common
+    /// never share a mouse button unless they are the same pad button.
+    #[test]
+    fn script_actions_of_one_context_never_share_a_mouse_button() {
+        const MOUSE_RIGHT: u32 = 0x1001;
+        const MOUSE_LEFT: u32 = 0x1000;
+        const KEY_BACK: u32 = 0x08;
+        const KEY_E: u32 = 0x45;
+        let (bindings, bad) = parse_default(DEFAULT_TSV);
+        assert!(bad.is_empty(), "{bad:?}");
+        let find = |id: &str| bindings.iter().find(|b| b.id == id).unwrap_or_else(|| panic!("{id} in the table"));
+        assert_eq!(find("INPUT_SCRIPT_LT").keys, [Some(MOUSE_RIGHT), None]);
+        assert_eq!(find("INPUT_SCRIPT_RT").keys, [Some(MOUSE_LEFT), None]);
+        assert_eq!(find("INPUT_SCRIPT_RRIGHT").keys, [Some(KEY_ESCAPE), Some(KEY_BACK)]);
+        assert!(esc_cancel_actions_of(&bindings).contains(&joaat("INPUT_SCRIPT_RRIGHT")), "Esc reaches B (not as the pause's key)");
+        assert_eq!(find("INPUT_SCRIPT_RUP").keys, [Some(KEY_E), None]);
+        let quit = find("INPUT_SCRIPT_RRIGHT");
+        for id in ["INPUT_MINIGAME_QUIT", "INPUT_FRONTEND_CANCEL"] {
+            let other = find(id);
+            assert!(other.keys.contains(&Some(KEY_BACK)), "{id} on Backspace");
+            assert!(quit.sources.iter().any(|s| other.sources.contains(s)), "{id}: the same pad button as B");
+        }
+        let mouse_button = |k: &Option<u32>| k.is_some_and(|k| (0x1000..0x1005).contains(&k));
+        let script: Vec<&Binding> = bindings.iter().filter(|b| b.action.starts_with("INPUT_SCRIPT_")).collect();
+        let mut shared = Vec::new();
+        for (i, a) in script.iter().enumerate() {
+            for b in &script[i + 1..] {
+                let key = a.keys.iter().filter(|k| mouse_button(k)).find(|k| b.keys.contains(k));
+                let together = a.own_contexts.iter().any(|c| b.own_contexts.contains(c));
+                let same_button = a.sources.iter().any(|s| b.sources.contains(s));
+                if let Some(k) = key
+                    && together
+                    && !same_button
+                {
+                    shared.push(format!("{} {} x {}", key_name(k.unwrap_or(0)), a.id, b.id));
+                }
+            }
+        }
+        assert!(shared.is_empty(), "script actions of one context on one mouse button: {shared:?}");
+    }
+
+    /// The special ability (eagle vision, 13/12, the player's choice): Caps and the mouse's
+    /// second side button. Each slot is itself (no route, no alias), the button only with the
+    /// device's mouse, and no other row has the button (the flashlight has the first). The key
+    /// gets the title's own pad sequence as every key does: the chord `0xFBE1582A` of
+    /// `PAD_L3+PAD_R3` that one key fires (action probe, partida 19:
+    /// `value_from=[1] KEY_CAPITAL`, `PAD_L3=0.00, PAD_R3=0.00`).
+    #[test]
+    fn special_ability_is_on_caps_and_the_second_side_button() {
+        const KEY_CAPITAL: u32 = 0x14;
+        const MOUSE_EXTRABTN1: u32 = 0x1003;
+        const MOUSE_EXTRABTN2: u32 = 0x1004;
+        const CHORD: u32 = 0xfbe1_582a;
+        let (bindings, bad) = parse_default(DEFAULT_TSV);
+        assert!(bad.is_empty(), "{bad:?}");
+        register_routes(&bindings);
+        let special = bindings.iter().find(|b| b.id == "INPUT_SPECIAL_ABILITY").expect("INPUT_SPECIAL_ABILITY in the table");
+        assert_eq!(special.action_hash, 0xcee1_2b50);
+        assert_eq!(special.keys, [Some(KEY_CAPITAL), Some(MOUSE_EXTRABTN2)]);
+        assert!(special.route.is_none() && special.prompt_route.is_none());
+        assert_eq!(slot_params(special, Some(KEY_CAPITAL), true), vec![KEY_CAPITAL]);
+        assert_eq!(slot_params(special, Some(MOUSE_EXTRABTN2), true), vec![MOUSE_EXTRABTN2]);
+        assert!(slot_params(special, Some(MOUSE_EXTRABTN2), false).is_empty(), "no mapping without the device's mouse");
+        assert_eq!(route_param_with(MOUSE_EXTRABTN2, &[ON_FOOT], &[], 0), MOUSE_EXTRABTN2);
+        for (button, owner) in [(MOUSE_EXTRABTN1, "INPUT_WEAPON_SPECIAL"), (MOUSE_EXTRABTN2, "INPUT_SPECIAL_ABILITY")] {
+            let rows: Vec<&str> =
+                bindings.iter().filter(|b| b.keys.contains(&Some(button))).map(|b| b.id.as_str()).collect();
+            assert_eq!(rows, vec![owner], "{button:#x}");
+        }
+        let p = plan(&|a| if a == special.action_hash { vec![CHORD] } else { vec![SEQ_DIRECT] }, &|_, _| None);
+        let seqs: Vec<u32> = p.mappings.iter().filter(|m| m.0 == special.action_hash).map(|m| m.1).collect();
+        assert!(!seqs.is_empty() && seqs.iter().all(|&s| s == CHORD), "the title's own sequence: {seqs:x?}");
     }
 
     /// `apply`'s count: the bindings whose keys differ from what went into

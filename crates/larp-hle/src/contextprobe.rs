@@ -300,12 +300,23 @@ static MENU_CURSOR_DATA: LazyLock<bool> =
 /// title reads the cursor there, or (rule R3) a menu by the data with
 /// `LARP_MENU_CURSOR_DATA=1`, else one of [`LIST_MENUS_FIXED`].
 pub(crate) fn is_menu_context(hash: u32) -> bool {
-    CURSOR_CONTEXTS.contains(&hash)
-        || if *MENU_CURSOR_DATA {
-            crate::inputrules::menu_cursor_data(hash).is_some()
-        } else {
-            LIST_MENUS_FIXED.contains(&hash)
-        }
+    !is_minigame(hash)
+        && (CURSOR_CONTEXTS.contains(&hash)
+            || if *MENU_CURSOR_DATA {
+                crate::inputrules::menu_cursor_data(hash).is_some()
+            } else {
+                LIST_MENUS_FIXED.contains(&hash)
+            })
+}
+
+/// A context of the title's `Minigame` group: its mouse is the look or the
+/// stick, never a menu's pointer, even where its data also lists the cursor
+/// actions (`0x6603ad5f`, the safe drill's: `INPUT_LOOK_LR/UD`,
+/// `INPUT_MINIGAME_MOVE_*`, the script sticks, LT/RT on the mouse's buttons
+/// and `INPUT_CURSOR_*`). Let go there, the mouse showed the arrow and moved
+/// a cursor instead of the drill (13/12, VODKA 0.7.0).
+fn is_minigame(hash: u32) -> bool {
+    crate::inputrules::context(hash).is_some_and(|c| c.group == joaat("Minigame"))
 }
 
 const _: () = assert!(joaat("FrontendMenu") == 0x4418_df2d);
@@ -1562,6 +1573,20 @@ mod tests {
             .filter(|&h| crate::inputrules::reads_cursor(h))
             .count();
         assert_eq!(n, CURSOR_CONTEXTS.len());
+    }
+
+    /// A minigame's context is never a menu, even with the cursor actions in
+    /// its data (the safe drill's `0x6603ad5f`); the other cursor contexts
+    /// stay menus.
+    #[test]
+    fn a_minigame_context_with_the_cursor_actions_is_not_a_menu() {
+        assert!(crate::inputrules::reads_cursor(0x6603_ad5f));
+        assert!(is_minigame(0x6603_ad5f));
+        assert!(!is_menu_context(0x6603_ad5f));
+        for h in CURSOR_CONTEXTS.iter().copied().filter(|&h| h != 0x6603_ad5f) {
+            assert!(is_menu_context(h), "{h:#010x}");
+        }
+        assert!(!is_minigame(joaat("FrontendMenu")));
     }
 
     /// The fixed list menus are menus by the data too (rule R3).

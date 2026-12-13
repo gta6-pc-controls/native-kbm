@@ -210,13 +210,53 @@ pub(super) unsafe fn is_drill_in(base: usize, b: u64) -> bool {
 /// the item has the focus: (item, since).
 pub(super) static DRILL_PENDING: Mutex<Option<(u64, u64)>> = Mutex::new(None);
 pub(super) static DRILLS: AtomicU64 = AtomicU64::new(0);
+/// Side-bar clicks that ended as the screen's Accept (set destination).
+pub(super) static MAP_SCREEN_ACCEPTS: AtomicU64 = AtomicU64::new(0);
+
+/// What a pending side-bar click (its item did not take the pad A's message)
+/// does next.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum SideClick {
+    /// Accept to the screen's hotkey that waits for it (the pad's A: set the destination).
+    ScreenAccept,
+    /// `MenuOption` to the `drillIn` hotkey (the D-pad right: the item opens).
+    DrillIn,
+    /// Neither is on yet: wait (up to [`DRILL_WAIT_US`]).
+    Wait,
+}
+
+/// The pad's A first (the screen's Accept, when a hotkey waits for it), the
+/// D-pad right's drill-in only for an item with nothing to accept.
+pub(super) fn side_click_step(screen_accept_on: bool, drill_in_on: bool) -> SideClick {
+    if screen_accept_on {
+        SideClick::ScreenAccept
+    } else if drill_in_on {
+        SideClick::DrillIn
+    } else {
+        SideClick::Wait
+    }
+}
+
+#[cfg(test)]
+#[test]
+fn a_side_bar_click_is_the_screens_accept_first_then_a_drill_in() {
+    // 13/12 (VODKA 0.7.0): a click on a place of the list only showed it; the
+    // pad's A there is the screen's "set destination".
+    assert_eq!(side_click_step(true, false), SideClick::ScreenAccept);
+    assert_eq!(side_click_step(true, true), SideClick::ScreenAccept);
+    assert_eq!(side_click_step(false, true), SideClick::DrillIn);
+    assert_eq!(side_click_step(false, false), SideClick::Wait);
+}
 /// How long a click waits for the `drillIn` hotkey to be on (the map's
 /// script enables it from the focused item, `_isDrillInItemSelected`).
 pub(super) const DRILL_WAIT_US: u64 = 600_000;
 
-/// The pending side-bar click: the `MenuOption` message to the `drillIn`
-/// hotkey's own handler (slot 21, `0x2331730`), as `INPUT_MAP_MENU_RIGHT`
-/// gives it, once the hotkey is on.
+/// The pending side-bar click (its item did not take the pad A's message):
+/// Accept to the screen's hotkey that waits for it once one is on (what the
+/// pad's A does there: set the destination), else the `MenuOption` message
+/// to the `drillIn` hotkey's own handler (slot 21, `0x2331730`), as
+/// `INPUT_MAP_MENU_RIGHT` gives it, once that hotkey is on (an item that
+/// opens).
 ///
 /// # Safety
 /// The UI's owner thread, every call's bytes matched at install.
@@ -234,6 +274,28 @@ pub(super) unsafe fn map_drill_in(base: usize, drill: u64) {
             *lock(&DRILL_PENDING) = None;
             return;
         }
+        // First what the pad's A does on the focused item: the screen's hotkey
+        // that waits for Accept and is on now (the footer's "set destination",
+        // turned on by the map's script once the item has the focus).
+        let screen_accept = screen_accept_hotkey(base, item);
+        if let (SideClick::ScreenAccept, Some(h)) = (side_click_step(screen_accept.is_some(), false), screen_accept) {
+            *lock(&DRILL_PENDING) = None;
+            // SAFETY: the owner thread; a validated hotkey's own handler.
+            let result = hand_message(base, h, type_id_at(ACCEPT_TYPE_ID), 0);
+            MAP_SCREEN_ACCEPTS.fetch_add(1, Ordering::Relaxed);
+            static ALINES: AtomicU32 = AtomicU32::new(0);
+            if ALINES.fetch_add(1, Ordering::Relaxed) < 40 {
+                tracing::info!(
+                    item = format_args!("{item:#x}"),
+                    hotkey = format_args!("{h:#x}"),
+                    hotkey_name = format_args!("{:08x}", rd::<u32>(h + HOTKEY_NAME)),
+                    handled = ?result,
+                    waited_ms = now.saturating_sub(since) / 1000,
+                    "menu pointer: map: side-bar click: Accept to the screen's hotkey that waits for it (its own handler, slot 21), as the pad's A (the footer's set destination)"
+                );
+            }
+            return;
+        }
         // The scan's hotkey, else one noted by its event handler.
         let hotkey = if is_drill_in(base, drill) {
             drill
@@ -248,7 +310,7 @@ pub(super) unsafe fn map_drill_in(base: usize, drill: u64) {
                 tracing::info!(
                     item = format_args!("{item:#x}"),
                     hotkey = format_args!("{hotkey:#x}"),
-                    "menu pointer: map: side-bar click: the drillIn hotkey stayed off (the item has nothing to open), no MenuOption sent"
+                    "menu pointer: map: side-bar click: neither the screen's Accept nor the drillIn hotkey came on (the item has nothing to set or open), nothing sent"
                 );
             }
             return;

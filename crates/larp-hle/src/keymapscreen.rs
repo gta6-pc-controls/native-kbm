@@ -1993,6 +1993,13 @@ fn list_icons(list: &[u8; ICON_LIST_SIZE]) -> Vec<u32> {
 
 /// `list`'s icons through `ring` (a native key cap to its round variant):
 /// whether one changed. The count and the rest of the list are kept.
+/// The key icon a Controls tab cell gets in place of its pad icon: its
+/// round variant (`ring`) when the title frames it in its round ring (a
+/// hold action), else as it is.
+fn cell_icon(icon: u32, framed: bool, ring: impl Fn(u32) -> Option<u32>) -> u32 {
+    if framed { ring(icon).unwrap_or(icon) } else { icon }
+}
+
 fn ring_list(list: &mut [u8; ICON_LIST_SIZE], ring: impl Fn(u32) -> Option<u32>) -> bool {
     let mut changed = false;
     for (at, icon) in list_icons(list).into_iter().enumerate() {
@@ -2086,10 +2093,11 @@ unsafe extern "C" fn icon_draw_hook(
         }
         // The title's round ring around the icon: our key caps round.
         let mut ringed = false;
+        let ring_on = have && framed(e) && *MODE == Mode::On && *RING_ROUND;
         if have && *MODE != Mode::Off {
             let before = list_icons(&copy);
             let framed_now = framed(e);
-            if framed_now && *MODE == Mode::On && *RING_ROUND {
+            if ring_on {
                 ringed = ring_list(&mut copy, larp_game::prompts::ring_icon);
             }
             note_ring(framed_now, &before, &list_icons(&copy), copy[ICON_LIST_FLAGS], [e, f, g, h, i]);
@@ -2107,7 +2115,9 @@ unsafe extern "C" fn icon_draw_hook(
         let Some(index) = CELL_ICONS.iter().position(|&n| n == pad_icon) else { return call(kept) };
         let Some(info) = CELLS_NOW.lock().unwrap_or_else(|e| e.into_inner())[index] else { return call(kept) };
         let current = peek::<u32>(info.cell + CELL_CURRENT).map_or(0, |n| n as usize).min(CELL_MAX - 1);
-        let key_icon = info.icons[current].or(info.icons[0]);
+        // In the ring (a hold action of the preview) the cell's key icon is
+        // round too, as every framed key icon above.
+        let key_icon = info.icons[current].or(info.icons[0]).map(|icon| cell_icon(icon, ring_on, larp_game::prompts::ring_icon));
         match key_icon {
             Some(icon) => copy[0..4].copy_from_slice(&icon.to_le_bytes()),
             // No key icon for the cell's action: no pad picture either (the key
@@ -5703,6 +5713,19 @@ mod tests {
         assert_eq!(list_icons(&list), [0x44C, 30, 0x200, 0x600]);
         // Only the icons changed: count, type, the pointer and the flags kept.
         assert_eq!(list[ICON_LIST_COUNT..], before[ICON_LIST_COUNT..]);
+    }
+
+    /// 12/12 (VODKA, the Controls tab's preview "A pé"): a hold action's
+    /// cell put its square key cap inside the title's round ring (its corners
+    /// over the ring); in the ring the cell's key icon is the round variant,
+    /// as every other framed key icon.
+    #[test]
+    fn a_cell_in_the_ring_gets_the_round_variant_of_its_key_icon() {
+        assert_eq!(cell_icon(0x109, true, ring), 0x409, "Tab");
+        assert_eq!(cell_icon(0x109, false, ring), 0x109, "not framed: the square cap");
+        assert_eq!(cell_icon(0x200, true, ring), 0x200, "the mouse: round already, no variant");
+        assert_eq!(cell_icon(0x14C, true, |_| None), 0x14C, "no variant in the movie");
+        assert_eq!(cell_icon(30, true, ring), 30, "a pad icon");
     }
 
     #[test]

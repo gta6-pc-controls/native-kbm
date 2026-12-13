@@ -66,6 +66,24 @@ pub const TTL_MS: u64 = 5_000;
 /// Regions kept at most.
 pub const MOST_REGIONS: usize = 64;
 
+/// How long a kept region may still answer a watched copy ([`Use::GuardedRead`],
+/// [`Use::GuardedWrite`]) past [`TTL_MS`], in ms: a stale one only fails
+/// (see the module docs), and the refresher ([`refresher`]) asks the kernel
+/// again for every region older than 4 s, on a thread of its own.
+///
+/// Why: with the 5 s keep alone, every region expired at once every ~5.02 s
+/// and the next hook on a title thread asked the kernel again (1-2 ms a
+/// query, 22 queries, 18-27 ms every 5 s): the mapper's tick took 4-13 ms
+/// once or twice every 5.02 s, so the update of the camera skipped a frame
+/// and ran twice in the next (measured, RE\vodka\RELATORIO-rodadas-r5-r7.md,
+/// "causa 3").
+pub const STALE_MS: u64 = 60_000;
+const STALE_US: u64 = STALE_MS * 1_000;
+/// The refresher asks again for regions this old (before [`TTL_MS`]).
+const REFRESH_AFTER_US: u64 = 4_000_000;
+/// The refresher's step.
+const REFRESH_EVERY_MS: u64 = 250;
+
 const READ_FLAGS: u32 =
     PAGE_READONLY | PAGE_READWRITE | PAGE_WRITECOPY | PAGE_EXECUTE_READ | PAGE_EXECUTE_READWRITE | PAGE_EXECUTE_WRITECOPY;
 /// Copy-on-write pages (an image's `.data` before its first write) are
@@ -137,17 +155,33 @@ fn answers(r: &Region, use_: Use) -> bool {
     }
 }
 
+/// A kept region of this age may answer `use_`: within [`TTL_MS`] for any
+/// use, within [`STALE_MS`] for a watched copy when the refresher runs.
+fn fresh_enough(age_us: u64, use_: Use, ttl: u64, stale_ok: bool) -> bool {
+    if age_us < ttl {
+        return true;
+    }
+    stale_ok && matches!(use_, Use::GuardedRead | Use::GuardedWrite) && age_us < STALE_US
+}
+
 fn kept(at: usize, end: usize, use_: Use, now: u64, ttl: u64) -> Option<Region> {
+    let stale_ok = refresher_running();
     let regions = REGIONS.read().unwrap_or_else(|e| e.into_inner());
     regions
         .iter()
-        .find(|r| r.start <= at && end <= r.end && now.saturating_sub(r.at_us) < ttl && may_answer(r, use_))
+        .find(|r| {
+            r.start <= at
+                && end <= r.end
+                && fresh_enough(now.saturating_sub(r.at_us), use_, ttl, stale_ok)
+                && may_answer(r, use_)
+        })
         .copied()
 }
 
 fn keep(r: Region, now: u64, ttl: u64) {
+    let keep_for = if refresher_running() { STALE_US.max(ttl) } else { ttl };
     let mut regions = REGIONS.write().unwrap_or_else(|e| e.into_inner());
-    regions.retain(|k| now.saturating_sub(k.at_us) < ttl && !(k.start == r.start && k.end == r.end));
+    regions.retain(|k| now.saturating_sub(k.at_us) < keep_for && !(k.start == r.start && k.end == r.end));
     if regions.len() >= MOST_REGIONS {
         // The oldest goes.
         if let Some(i) = regions.iter().enumerate().min_by_key(|(_, k)| k.at_us).map(|(i, _)| i) {
@@ -155,6 +189,71 @@ fn keep(r: Region, now: u64, ttl: u64) {
         }
     }
     regions.push(r);
+}
+
+/// Regions due for the refresher: kept for [`REFRESH_AFTER_US`] or more.
+fn due_for_refresh(regions: &[Region], now: u64) -> Vec<(usize, usize)> {
+    regions
+        .iter()
+        .filter(|r| now.saturating_sub(r.at_us) >= REFRESH_AFTER_US)
+        .map(|r| (r.start, r.end))
+        .collect()
+}
+
+static REFRESHER: OnceLock<bool> = OnceLock::new();
+/// Queries the refresher made since the last summary, and their µs.
+static REFRESH_QUERIES: AtomicU64 = AtomicU64::new(0);
+static REFRESH_NS: AtomicU64 = AtomicU64::new(0);
+
+/// `LARP_MEMCHECK_REFRESH=0`: no refresher (every region expires after
+/// [`TTL_MS`] and is asked again on the thread that next meets it).
+fn refresher_wanted() -> bool {
+    !std::env::var("LARP_MEMCHECK_REFRESH").is_ok_and(|v| matches!(v.trim(), "0" | "off"))
+}
+
+/// The refresher runs (started on the first check, [`start_refresher`]).
+fn refresher_running() -> bool {
+    REFRESHER.get().copied().unwrap_or(false)
+}
+
+fn start_refresher() {
+    REFRESHER.get_or_init(|| {
+        refresher_wanted()
+            && std::thread::Builder::new().name("larp-memcheck-refresh".into()).spawn(refresher).is_ok()
+    });
+}
+
+/// Every [`REFRESH_EVERY_MS`]: the kernel's answer again for each kept region
+/// older than [`REFRESH_AFTER_US`], off the title's threads; a region no
+/// longer committed and readable with the same start goes.
+fn refresher() {
+    loop {
+        std::thread::sleep(std::time::Duration::from_millis(REFRESH_EVERY_MS));
+        let due = due_for_refresh(&REGIONS.read().unwrap_or_else(|e| e.into_inner()), now_us());
+        for (start, end) in due {
+            // SAFETY: plain data, filled by the call.
+            let mut info: MEMORY_BASIC_INFORMATION = unsafe { std::mem::zeroed() };
+            let began = Instant::now();
+            // SAFETY: a query of our own process's address space into a value of ours.
+            let got = unsafe { VirtualQuery(start as *const _, &mut info, size_of::<MEMORY_BASIC_INFORMATION>()) };
+            REFRESH_QUERIES.fetch_add(1, Ordering::Relaxed);
+            REFRESH_NS.fetch_add(began.elapsed().as_nanos() as u64, Ordering::Relaxed);
+            let now = now_us();
+            let mut regions = REGIONS.write().unwrap_or_else(|e| e.into_inner());
+            let Some(i) = regions.iter().position(|r| r.start == start && r.end == end) else { continue };
+            if got != 0 && info.State == MEM_COMMIT && info.BaseAddress as usize == start && protect_reads(info.Protect) {
+                regions[i] = Region {
+                    start,
+                    end: start.saturating_add(info.RegionSize),
+                    protect: info.Protect,
+                    kind: info.Type,
+                    at_us: now,
+                };
+            } else {
+                regions.swap_remove(i);
+            }
+        }
+    }
 }
 
 /// The kernel's answer for the page of `at` (committed only), kept.
@@ -191,6 +290,7 @@ fn check(at: usize, len: usize, use_: Use) -> bool {
     if at < LOWEST || end > HIGHEST {
         return false;
     }
+    start_refresher();
     let ttl = TTL_US;
     let now = now_us();
     if ttl > 0
@@ -556,12 +656,16 @@ pub fn summary_if_due() {
     let query_ns = QUERY_NS.swap(0, Ordering::Relaxed);
     let hits = HITS.swap(0, Ordering::Relaxed);
     let faults = FAULTS.swap(0, Ordering::Relaxed);
+    let refresh_queries = REFRESH_QUERIES.swap(0, Ordering::Relaxed);
+    let refresh_ns = REFRESH_NS.swap(0, Ordering::Relaxed);
     let frame = larp_gpu::frame::current();
     tracing::info!(
-        "perf: hooks the last ~5 s total_us={}{hooks} memcheck_queries={queries} memcheck_query_us={} memcheck_kept_answers={hits} memcheck_copy_faults={faults} ttl_ms={} frame={frame}",
+        "perf: hooks the last ~5 s total_us={}{hooks} memcheck_queries={queries} memcheck_query_us={} memcheck_kept_answers={hits} memcheck_copy_faults={faults} ttl_ms={} refresher={} refresh_queries={refresh_queries} refresh_query_us={} frame={frame}",
         total_ns / 1_000,
         query_ns / 1_000,
         TTL_MS,
+        refresher_running(),
+        refresh_ns / 1_000,
     );
 }
 
@@ -611,6 +715,30 @@ mod tests {
     fn advisory_writable(at: usize, len: usize) -> bool {
         // SAFETY: the answer is only compared, nothing is written raw.
         unsafe { writable(at, len) }
+    }
+
+    #[test]
+    fn a_watched_copy_may_use_a_stale_region_while_the_refresher_runs() {
+        let ttl = TTL_US;
+        // Within the keep: every use.
+        assert!(fresh_enough(ttl - 1, Use::Raw, ttl, false));
+        assert!(fresh_enough(ttl - 1, Use::GuardedRead, ttl, true));
+        // Past it: only a watched copy, only with the refresher, only within STALE_MS.
+        assert!(fresh_enough(ttl + 1, Use::GuardedRead, ttl, true));
+        assert!(fresh_enough(ttl + 1, Use::GuardedWrite, ttl, true));
+        assert!(!fresh_enough(ttl + 1, Use::GuardedRead, ttl, false));
+        assert!(!fresh_enough(ttl + 1, Use::Raw, ttl, true));
+        assert!(!fresh_enough(ttl + 1, Use::Write, ttl, true));
+        assert!(!fresh_enough(STALE_US, Use::GuardedRead, ttl, true));
+    }
+
+    #[test]
+    fn the_refresher_takes_regions_kept_four_seconds_or_more() {
+        let r = |start: usize, at_us: u64| Region { start, end: start + 0x1000, protect: 4, kind: 0, at_us };
+        let now = 10_000_000;
+        let regions = [r(0x10000, now - 1_000_000), r(0x20000, now - REFRESH_AFTER_US), r(0x30000, now - 9_000_000)];
+        assert_eq!(due_for_refresh(&regions, now), vec![(0x20000, 0x21000), (0x30000, 0x31000)]);
+        assert!(REFRESH_AFTER_US < TTL_US, "refreshed before it would expire");
     }
 
     #[test]

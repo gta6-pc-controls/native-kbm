@@ -558,6 +558,11 @@ unsafe extern "C" fn tick_hook() {
     if crate::actionprobe::active() {
         crate::actionprobe::tick();
     }
+    // The prompt life probe (`input-probes` builds, `LARP_PROMPT_LIFE_PROBE=1`).
+    #[cfg(feature = "probes")]
+    if crate::promptlife::active() {
+        crate::promptlife::tick();
+    }
     // The key self-test (`diagnostics` builds only).
     #[cfg(feature = "probes")]
     if crate::keyautotest::requested() {
