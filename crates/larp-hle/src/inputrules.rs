@@ -241,6 +241,12 @@ pub(crate) fn is_main(hash: u32) -> bool {
     context(hash).is_some_and(|c| c.group == GROUP_MAIN)
 }
 
+/// The context is a minigame's (group `Minigame`): Esc's "back" by the pad's B
+/// ([`context_back`]) and the triggers' partial pressure (`crate::triggerpressure`).
+pub(crate) fn is_minigame(hash: u32) -> bool {
+    context(hash).is_some_and(|c| c.group == GROUP_MINIGAME)
+}
+
 /// A context's Esc "back": in its own `Actions` (`through_children` false)
 /// or through its child contexts (true). `None` for the game's own contexts.
 ///

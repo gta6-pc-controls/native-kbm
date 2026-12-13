@@ -81,6 +81,7 @@ pub mod promptlife;
 pub mod promptrefresh;
 pub mod promptrelayout;
 pub mod promptroute;
+pub mod triggerpressure;
 pub mod prompttext;
 pub mod actionnames;
 pub mod contextprobe;

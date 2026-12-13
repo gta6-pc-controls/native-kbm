@@ -2162,6 +2162,23 @@ fn bump() {
     GENERATION.fetch_add(1, Ordering::Relaxed);
 }
 
+/// The key or button is bound, in a minigame's context that is on, to an action of a
+/// pad trigger (`PAD_L2` / `PAD_R2`): `crate::nativekbm` sends it as a value
+/// (`crate::triggerpressure`), the trigger's partial pressure.
+pub(crate) fn analog_trigger_on(param: u32, on: &[u32]) -> bool {
+    analog_trigger_of(&table().bindings, param, on)
+}
+
+fn analog_trigger_of(bindings: &[Binding], param: u32, on: &[u32]) -> bool {
+    let minigames: Vec<u32> = on.iter().copied().filter(|&c| crate::inputrules::is_minigame(c)).collect();
+    !minigames.is_empty()
+        && bindings.iter().any(|b| {
+            b.keys.contains(&Some(param))
+                && matches!(b.pad.split('/').next(), Some("PAD_L2" | "PAD_R2"))
+                && b.own_contexts.iter().any(|c| minigames.contains(c))
+        })
+}
+
 /// A script's pad mirror (`INPUT_SCRIPT_*`, the pad buttons the scripts read in
 /// their minigames): on Esc it is a "back" only in a minigame's context
 /// (`crate::inputrules::esc_route`).
@@ -2331,6 +2348,26 @@ mod tests {
             }
         }
         assert!(shared.is_empty(), "script actions of one context on one mouse button: {shared:?}");
+    }
+
+    /// The safe drill's triggers (13/12): in its context `6603AD5F` (group `Minigame`) the right
+    /// button is LT (`PAD_L2`) and the left one RT (`PAD_R2`): both are sent as values there
+    /// (`crate::triggerpressure`); on foot, locked on a person or for a key that is not a
+    /// trigger's, they stay keys.
+    #[test]
+    fn the_buttons_are_analog_triggers_only_in_a_minigame() {
+        const MOUSE_LEFT: u32 = 0x1000;
+        const MOUSE_RIGHT: u32 = 0x1001;
+        const KEY_E: u32 = 0x45;
+        const DRILL: u32 = 0x6603_ad5f;
+        let (bindings, bad) = parse_default(DEFAULT_TSV);
+        assert!(bad.is_empty(), "{bad:?}");
+        assert!(crate::inputrules::is_minigame(DRILL));
+        assert!(analog_trigger_of(&bindings, MOUSE_RIGHT, &[ON_FOOT, DRILL]));
+        assert!(analog_trigger_of(&bindings, MOUSE_LEFT, &[ON_FOOT, DRILL]));
+        assert!(!analog_trigger_of(&bindings, KEY_E, &[ON_FOOT, DRILL]), "Y is a button");
+        assert!(!analog_trigger_of(&bindings, MOUSE_RIGHT, &[ON_FOOT]), "on foot: the aim stays a key");
+        assert!(!analog_trigger_of(&bindings, MOUSE_RIGHT, &[ON_FOOT, joaat("InteractionLockOn")]));
     }
 
     /// The special ability (eagle vision, 13/12, the player's choice): Caps and the mouse's

@@ -1595,6 +1595,26 @@ static MOUSE_SENT: Mutex<MouseSent> = Mutex::new(MouseSent {
     wheel_up: false,
     wheel_down: false,
 });
+/// The buttons sent as a trigger's partial pressure (`crate::triggerpressure`):
+/// per button its ramp, the value the title's value sender keeps (its
+/// `rdx`), whether it is analog now, whether it is held over from an analog
+/// spell (it becomes a key again only once let go), and when it last moved.
+struct Analog {
+    ramp: [crate::triggerpressure::Ramp; 5],
+    on: [bool; 5],
+    held_over: [bool; 5],
+    last: Option<Instant>,
+}
+static ANALOG: Mutex<Analog> = Mutex::new(Analog {
+    ramp: [crate::triggerpressure::Ramp { level: 0.0 }; 5],
+    on: [false; 5],
+    held_over: [false; 5],
+    last: None,
+});
+/// The value sender's kept value per button (it compares, then writes it).
+static ANALOG_STORED: [AtomicU32; 5] = [const { AtomicU32::new(0) }; 5];
+static ANALOG_LINES: AtomicU64 = AtomicU64::new(0);
+const ANALOG_LINES_MAX: u64 = 40;
 static MOUSE_EVENTS: AtomicU64 = AtomicU64::new(0);
 
 /// The real keyboard holds this key now (the half in use of the device's
@@ -1664,8 +1684,60 @@ unsafe extern "C" fn kbm_update_hook(device: usize, arg: usize) {
     let mut count = 0u64;
     let want = if focus_ours { mouse.down | mouse.pressed } else { 0 };
     const BUTTONS: [u8; 5] = [BUTTON_LEFT, BUTTON_RIGHT, BUTTON_MIDDLE, BUTTON_X1, BUTTON_X2];
+    // A trigger's partial pressure (`crate::triggerpressure`): a button bound to a pad trigger in a
+    // minigame on now goes as a value that rises while held and falls while up.
+    let cfg = *crate::triggerpressure::CONFIG;
+    let mut analog = ANALOG.lock().unwrap_or_else(|e| e.into_inner());
+    let now_at = Instant::now();
+    let dt = analog.last.replace(now_at).map_or(0.0, |t| now_at.duration_since(t).as_secs_f32());
+    let on_now = if cfg.on && crate::keymap::live() { contexts_on() } else { Vec::new() };
     for (i, bit) in BUTTONS.into_iter().enumerate() {
         let down = want & bit != 0;
+        let param = MOUSE_LEFT + i as u32;
+        let analog_now = cfg.on && !on_now.is_empty() && crate::keymap::analog_trigger_on(param, &on_now);
+        if analog_now != analog.on[i] {
+            analog.on[i] = analog_now;
+            analog.ramp[i] = crate::triggerpressure::Ramp::default();
+            if analog_now {
+                // Out of the key's state: what the button held as a key is let go first.
+                if sent.buttons & bit != 0 {
+                    // SAFETY: as below.
+                    unsafe { key_event(device, param, 0) };
+                    sent.buttons &= !bit;
+                    count += 1;
+                }
+            } else {
+                // Back to a key: the value goes to 0 (released), and a button still
+                // held only becomes a key's press once let go.
+                // SAFETY: the title's value sender with our kept value for this button, on the
+                // mapper's thread in the device's update (as the key sender).
+                unsafe { value_event(device, ANALOG_STORED[i].as_ptr() as usize, param, &11u32, 0.0) };
+                analog.held_over[i] = down;
+            }
+            if ANALOG_LINES.fetch_add(1, Ordering::Relaxed) < ANALOG_LINES_MAX {
+                tracing::info!(
+                    button = %param_label(param),
+                    analog = analog_now,
+                    rise = cfg.rise,
+                    fall = cfg.fall,
+                    frame = larp_gpu::frame::current(),
+                    "native kbm: trigger pressure: the button goes as a pad trigger's value (a minigame's trigger) or as a key again"
+                );
+            }
+        }
+        if analog.on[i] {
+            let level = analog.ramp[i].step(down, dt, &cfg);
+            let flags = crate::triggerpressure::flags_for(level);
+            // SAFETY: the title's value sender (bytes compared at install) with our kept value for
+            // this button (it compares, then writes it), on the mapper's thread in the device's
+            // update; the event is the key sender's with the ramp's value.
+            unsafe { value_event(device, ANALOG_STORED[i].as_ptr() as usize, param, &flags, level) };
+            continue;
+        }
+        analog.held_over[i] &= down;
+        if analog.held_over[i] {
+            continue;
+        }
         if down != (sent.buttons & bit != 0) {
             // SAFETY: as above.
             unsafe { key_event(device, MOUSE_LEFT + i as u32, u32::from(down)) };
