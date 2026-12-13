@@ -1292,6 +1292,7 @@ mod tests {
     #[test]
     fn the_title_stick_runs_only_in_the_arcade_aim() {
         assert!(look_takes_title_stick(0xc8a2_cac4));
+        assert!(look_takes_title_stick(0xa21d_5243), "the twin-shooter (13/12 family F4)");
         for other in [0, 0xf4fd_c93b, 0xd8f9_e406, 0xf5a6_38b9] {
             assert!(!look_takes_title_stick(other), "{other:08X}");
         }

@@ -39,7 +39,9 @@ use crate::namehash::joaat;
 /// The kinds of object a builder hands over.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub(crate) enum Kind {
-    /// The prompt (`0xbb75b0`'s `rcx`, or `0x47e480` / `0xb1ea80`'s `rdx`).
+    /// The prompt (`0xbb75b0`'s `rcx`, or `0x47e480` / `0xb1ea80`'s `rdx`): no longer
+    /// watched (13/12: an object on the builder's stack, its bytes change every frame).
+    #[cfg_attr(not(test), allow(dead_code))]
     Prompt,
     /// `0xb1ea80`'s `rcx`.
     Widget,
@@ -67,7 +69,13 @@ impl Kind {
 }
 
 const MAX_WATCHED: usize = 12;
-const MAX_LINES: u32 = 600;
+/// Lines at most (`LARP_PROMPT_LIFE_LINES`, default 600).
+static MAX_LINES: LazyLock<u32> = LazyLock::new(|| {
+    std::env::var("LARP_PROMPT_LIFE_LINES").ok().and_then(|v| v.trim().parse().ok()).unwrap_or(600)
+});
+/// The world prompt's frame stamp (`crate::keymap`'s end of a `@shown` route): its moves are
+/// not lines of their own; it stopping or moving again is.
+const WORLD_STAMP: usize = 0xc78;
 
 struct Watched {
     action: u32,
@@ -76,6 +84,8 @@ struct Watched {
     /// The last bytes read (`None`: not read yet or unreadable).
     last: Option<Vec<u8>>,
     noted_frame: u64,
+    /// The world prompt's stamp stood still at the last read.
+    stamp_still: bool,
 }
 
 static ON: LazyLock<bool> = LazyLock::new(|| larp_core::switch::on("LARP_PROMPT_LIFE_PROBE"));
@@ -109,7 +119,7 @@ fn parse_actions(list: &str) -> Vec<u32> {
 }
 
 fn line_allowed() -> bool {
-    LINES.fetch_add(1, Ordering::Relaxed) < MAX_LINES
+    LINES.fetch_add(1, Ordering::Relaxed) < *MAX_LINES
 }
 
 /// `crate::promptroute`: a builder gave the token of `action`; `objects` are
@@ -136,16 +146,22 @@ pub(crate) fn note(action: u32, objects: &[(Kind, usize)]) {
                 "prompt life probe: object noted at the prompt's build (read again at every mapper update)"
             );
         }
-        watched.push(Watched { action, kind, at, last: None, noted_frame: frame });
+        watched.push(Watched { action, kind, at, last: None, noted_frame: frame, stamp_still: false });
     }
 }
 
-/// The u32 words that differ: `+off: old -> new` (offsets from the object).
+/// The u32 words that differ: `+off: old -> new` (offsets from the object),
+/// the word at `skip` left out.
+#[cfg(test)]
 fn diff_words(first: usize, old: &[u8], new: &[u8]) -> String {
+    diff_words_but(first, old, new, None)
+}
+
+fn diff_words_but(first: usize, old: &[u8], new: &[u8], skip: Option<usize>) -> String {
     old.chunks(4)
         .zip(new.chunks(4))
         .enumerate()
-        .filter(|(_, (a, b))| a != b)
+        .filter(|(i, (a, b))| a != b && Some(first + i * 4) != skip)
         .map(|(i, (a, b))| format!("+{:#x}: {} -> {}", first + i * 4, hex_word(a), hex_word(b)))
         .collect::<Vec<_>>()
         .join(", ")
@@ -168,15 +184,35 @@ pub fn tick() {
         // read through `crate::memcheck`'s guarded copy (a page gone fails the
         // read instead of faulting); nothing of ours writes it.
         let readable = unsafe { crate::memcheck::read_bytes(w.at + first, &mut now) };
+        let skip = (w.kind == Kind::World).then_some(WORLD_STAMP);
+        if let (Some(old), true, Some(at)) = (&w.last, readable, skip) {
+            let word = |b: &[u8]| b.get(at - first..at - first + 4).map(|x| x.to_vec());
+            let still = word(old) == word(&now);
+            if still != w.stamp_still {
+                w.stamp_still = still;
+                if line_allowed() {
+                    tracing::info!(
+                        action = format_args!("{:#010x}", w.action),
+                        at = format_args!("{:#x}", w.at),
+                        stamp = %word(&now).map_or_else(|| "-".to_owned(), |b| hex_word(&b)),
+                        frames_since_noted = frame.saturating_sub(w.noted_frame),
+                        frame,
+                        "prompt life probe: world prompt's frame stamp (+0xc78) {}",
+                        if still { "stopped" } else { "moves again" }
+                    );
+                }
+            }
+        }
         match (&w.last, readable) {
             (Some(old), true) if *old != now => {
-                if line_allowed() {
+                let changed = diff_words_but(first, old, &now, skip);
+                if !changed.is_empty() && line_allowed() {
                     tracing::info!(
                         action = format_args!("{:#010x}", w.action),
                         object = w.kind.name(),
                         at = format_args!("{:#x}", w.at),
                         frames_since_noted = frame.saturating_sub(w.noted_frame),
-                        changed = %diff_words(first, old, &now),
+                        changed = %changed,
                         frame,
                         "prompt life probe: object changed"
                     );
@@ -218,6 +254,13 @@ mod tests {
         let new = [1u8, 0, 0, 0, 9, 0, 0, 0, 3, 7];
         assert_eq!(diff_words(0x2e0, &old, &new), "+0x2e4: 00000002 -> 00000009, +0x2e8: 00000003 -> 00000703");
         assert_eq!(diff_words(0, &old, &old), "");
+    }
+
+    #[test]
+    fn the_world_stamp_is_left_out_of_the_changes() {
+        let old = [1u8, 0, 0, 0, 2, 0, 0, 0];
+        let new = [9u8, 0, 0, 0, 3, 0, 0, 0];
+        assert_eq!(diff_words_but(0xc74, &old, &new, Some(0xc78)), "+0xc74: 00000001 -> 00000009");
     }
 
     #[test]

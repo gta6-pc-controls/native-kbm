@@ -1,0 +1,429 @@
+# Minigame contexts and the actions their scripts read (RE\minigames\extrair.py, static study of the
+# 746 scripts of build 1.0.2.1). Columns: context, kind (m = group Minigame, b = behaves like one),
+# action, how (pressed|just_pressed|just_released|released|value|object|hold|how_long_ago|debounce),
+# thresholds (op value;...), hold (ms>=value), program.
+03FF5588	b					
+050079F5	b					
+050079F5	b	B2915FE0	value	ble 0.3		000523(cubanvaultrobbery)
+055FC7F8	m					
+087924B0	m					
+087924B0	m	A65EBAB4	value			000375
+087924B0	m	DEB34313	value			000375
+099F0FED	b					
+099F0FED	b	AD7FCC5B	object	slots 6:2		000023(storyhubs)
+099F0FED	b	65F9EC5B	object	slots 6:2		000023(storyhubs)
+099F0FED	b	226EB1EF	value			000023(storyhubs)
+099F0FED	b	F431D57A	value			000023(storyhubs)
+19591F0E	m					
+1A773CEE	b					
+1CFD14FF	b					
+1FF0EE37	m					
+21193D88	b	17DA4117	value	cgt 0.5		000092(arcadegamehunter)
+21193D88	b	07B8BEAF	just_pressed			000092(arcadegamehunter)
+21193D88	b	07B8BEAF	just_released			000092(arcadegamehunter)
+21193D88	b	C13A6564	just_pressed			000092(arcadegamehunter)
+21193D88	b	1AB24365	just_pressed			000092(arcadegamehunter)
+21193D88	b	096672B2	just_pressed			000092(arcadegamehunter)
+21193D88	b	E9094BA0	just_released			000092(arcadegamehunter)
+21193D88	b	09F2184E	just_released			000092(arcadegamehunter)
+21193D88	b	8EAE0B66	value			000075
+21193D88	b	D0D80FBD	value			000075
+237445ED	m					
+237445ED	m	39CE21F8	value			000238(beachinfluencer)
+237445ED	m	4B91C57F	value	bge 0.2		000238(beachinfluencer)
+237445ED	m	FDA83190	value			000238(beachinfluencer)
+237445ED	m	4D8FB4C1	value			000735
+243F5354	b					
+27D8DF74	m					
+27D8DF74	m	26E9CD17	value			000065(treasurehuntercharter)
+27D8DF74	m	2B314A1E	value			000065(treasurehuntercharter)
+27D8DF74	m	C13A6564	object	slots 4:8		000117(stuckvehicle)
+27D8DF74	m	07B8BEAF	object	slots 4:8		000117(stuckvehicle)
+27D8DF74	m	A987235F	value			000377(ecogroupfracking)
+27D8DF74	m	D2047988	value			000377(ecogroupfracking)
+27D8DF74	m	2B314A1E	debounce			000432
+27D8DF74	m	26E9CD17	debounce			000432
+27D8DF74	m	2B314A1E	object	slots 4:2,8:1		000432
+27D8DF74	m	26E9CD17	object	slots 4:2,8:1		000432
+27D8DF74	m	E9094BA0	pressed			000476
+27D8DF74	m	E9094BA0	debounce			000476
+27D8DF74	m	CF8A4ECA	object	slots C:1,cbA:1		000476
+27D8DF74	m	37933367	object	slots 		000476
+27D8DF74	m	CF8A4ECA	object	slots C:1,D:1,17:1,cbA:1		000476
+27D8DF74	m	D82E0BD2	object	slots C:1		000476
+27D8DF74	m	E31C6A41	object	slots C:1		000476
+27D8DF74	m	2B314A1E	object	slots 14:7,1B:48,4:1		000506
+27D8DF74	m	26E9CD17	object	slots 4:1		000506
+27D8DF74	m	2B314A1E	object	slots F:4,4:2		000682(couchloader)
+27D8DF74	m	26E9CD17	object	slots 4:2		000682(couchloader)
+27D8DF74	m	2B314A1E	object	slots 4:1		000691(conveniencestoregator)
+27D8DF74	m	26E9CD17	object	slots A:1,4:1		000691(conveniencestoregator)
+27D8DF74	m	07B8BEAF	value	ble 0		BillionairePenthouse(billionairepenthouse)
+28CDC578	b					
+28CDC578	b	296AFCEA	object	slots 4:8,5:2,6:2,2A:1;bgt 0;bge 0.9	500>=0.95	000032
+28CDC578	b	D08EAF2E	object	slots 4:8,5:2,6:2,2A:1;bgt 0;bge 0.9	500>=0.95	000032
+2BD032ED	b					
+2D8AF884	m					
+313FC4C4	b					
+313FC4C4	b	B2915FE0	value			000529
+31A0BAF6	b	09F2184E	just_released			000092 000481 ArcadeGameSurvivor 000314
+36C5BD1C	m					
+36C5BD1C	m	D2047988	value			000476
+36C5BD1C	m	A987235F	value			000476
+36C5BD1C	m	CF8A4ECA	object	slots C:1,cbA:1		000476
+36C5BD1C	m	CF8A4ECA	object	slots C:1,D:1,17:1,cbA:1		000476
+36C5BD1C	m	D82E0BD2	object	slots C:1		000476
+36C5BD1C	m	4A903C11	object	slots C:1		000476
+36C5BD1C	m	E31C6A41	object	slots C:1		000476
+3761C5E5	m					
+38B9BAAC	b					
+38B9BAAC	b	D51B784F	just_pressed			000348(dronerace)
+39DA7BB9	m					
+3A69067B	b					
+3A69067B	b	B2915FE0	value			000048
+3A69067B	b	597C337F	value			000048
+3B627F96	m					
+3B627F96	m	E9094BA0	pressed			000476
+3B627F96	m	E9094BA0	debounce			000476
+419E209E	m					
+41DF565E	m					
+41DF565E	m	D82E0BD2	object	slots C:1		000476
+41DF565E	m	4A903C11	object	slots C:1		000476
+41DF565E	m	E31C6A41	object	slots C:1		000476
+41DF565E	m	4D8FB4C1	object	slots C:1,D:2		000476
+41DF565E	m	FDA83190	object	slots C:1,D:2		000476
+42793EE3	m					
+479A57FA	b					
+483532C3	m					
+483532C3	m	E9094BA0	pressed			000476
+483532C3	m	F84FA74F	object	slots C:1,cbA:1		000476
+483532C3	m	E9094BA0	debounce			000476
+483532C3	m	F84FA74F	pressed			000476
+483532C3	m	F84FA74F	object	slots C:1,D:1		000476
+483532C3	m	F84FA74F	debounce			000476
+483532C3	m	F84FA74F	object	slots C:1,cb4:2		000476
+4AEF07BB	b					
+4BAC0E54	m					
+4D5DDFAE	b					
+4F3CC851	m					
+5197811D	m					
+5197811D	m	F84FA74F	object	slots C:1,cbA:1		000476
+5197811D	m	F84FA74F	pressed			000476
+5197811D	m	F84FA74F	object	slots C:1,D:1		000476
+5197811D	m	F84FA74F	debounce			000476
+5197811D	m	F84FA74F	object	slots C:1,cb4:2		000476
+52C25AE5	m					
+58D7DA3C	m					
+58D7DA3C	m	4F754720	value			000476
+58D7DA3C	m	B2F45B72	value			000476
+58D7DA3C	m	EAFAD9BA	value			000476
+58D7DA3C	m	E9094BA0	pressed			000476
+58D7DA3C	m	F84FA74F	object	slots C:1,cbA:1		000476
+58D7DA3C	m	E9094BA0	debounce			000476
+58D7DA3C	m	B2F45B72	value	bne 0;beq 0		000476
+58D7DA3C	m	F84FA74F	pressed			000476
+58D7DA3C	m	CF8A4ECA	object	slots C:1,cbA:1		000476
+58D7DA3C	m	CF8A4ECA	object	slots C:1,D:1,17:1,cbA:1		000476
+58D7DA3C	m	F84FA74F	object	slots C:1,D:1		000476
+58D7DA3C	m	F84FA74F	debounce			000476
+58D7DA3C	m	4AE7569E	debounce			000476
+58D7DA3C	m	F84FA74F	object	slots C:1,cb4:2		000476
+61A612CA	m					
+62E5CA01	m					
+6603AD5F	m					
+6603AD5F	m	597C337F	prompt			shared(shared)
+6603AD5F	m	A987235F	prompt			shared(shared)
+6603AD5F	m	771D6E13	prompt			shared(shared)
+6603AD5F	m	22A3B800	prompt			shared(shared)
+6603AD5F	m	A987235F	value			shared(shared)
+6603AD5F	m	D2047988	value			shared(shared)
+6603AD5F	m	2B314A1E	hold	slots 4:8,2A:1	500ms>=0.949999988079071	shared(shared)
+6603AD5F	m	26E9CD17	hold	slots 4:8,2A:1	500ms>=0.949999988079071	shared(shared)
+6603AD5F	m	B2915FE0	value			shared(shared)
+6603AD5F	m	597C337F	value	ble 0.001;bgt 0.001		shared(shared)
+6603AD5F	m	D2047988	value	bne 0;bne 0		shared(shared)
+6603AD5F	m	D2047988	value	bgt 0;ble 0		shared(shared)
+6603AD5F	m	B2915FE0	object	slots C:1,cb4:2		shared(shared)
+6603AD5F	m	597C337F	object	slots C:1,cb4:2		shared(shared)
+6603AD5F	m	2B314A1E	object	slots 21:1,22:18		shared(shared)
+6603AD5F	m	26E9CD17	object	slots 0:2,8:1		shared(shared)
+6603AD5F	m	597C337F	value			shared(shared)
+6603AD5F	m	771D6E13	pressed			shared(shared)
+6603AD5F	m	07CE1E61	value			shared(shared)
+6603AD5F	m	D04E9FE2	just_pressed			shared(shared)
+6603AD5F	m	B1DA5574	pressed			shared(shared)
+674C40DD	m					
+674C40DD	m	E9094BA0	pressed			000476
+674C40DD	m	F84FA74F	object	slots C:1,cbA:1		000476
+674C40DD	m	E9094BA0	debounce			000476
+674C40DD	m	F84FA74F	pressed			000476
+674C40DD	m	F84FA74F	object	slots C:1,D:1		000476
+674C40DD	m	F84FA74F	debounce			000476
+674C40DD	m	F84FA74F	object	slots C:1,cb4:2		000476
+676F68BD	b					
+676F68BD	b	A5904329	value			000377(ecogroupfracking)
+676F68BD	b	5B52AEAF	value	bge 0.8		000377(ecogroupfracking)
+676F68BD	b	A987235F	value			000377(ecogroupfracking)
+676F68BD	b	D2047988	value			000377(ecogroupfracking)
+6B0572B8	b					
+6B0572B8	b	A987235F	value			000639(clublaunchparty)
+6B0572B8	b	D2047988	value			000639(clublaunchparty)
+6B0572B8	b	A987235F	value	bgt 0.5;ble 0.5		000639(clublaunchparty)
+6B0572B8	b	226EB1EF	value			000639(clublaunchparty)
+6B0572B8	b	F431D57A	value			000639(clublaunchparty)
+6B0572B8	b	8E0362ED	object	slots 		000639(clublaunchparty)
+6B0572B8	b	1C698089	object	slots 		000639(clublaunchparty)
+6B0572B8	b	FBD7B3E6	value	blt 1		000639(clublaunchparty)
+6B0572B8	b	43DBF61F	value	blt 1		000639(clublaunchparty)
+6B0572B8	b	D596CFB0	value	blt 1		000639(clublaunchparty)
+6B0572B8	b	60C65EB4	value			000639(clublaunchparty)
+6B0572B8	b	4685AA33	value	bgt 0.5;ble 0.5		000639(clublaunchparty)
+6DFC10BE	m					
+6DFC10BE	m	E5840C9C	object	slots D:1,21:1,22:1,cbA:1		000106(acthub)
+6DFC10BE	m	F431D57A	value			000106(acthub)
+716AE484	m					
+731F46F7	m					
+731F46F7	m	226EB1EF	value			000023(storyhubs)
+731F46F7	m	F431D57A	value			000023(storyhubs)
+74B4CB2F	b					
+797F4205	m					
+7E3776AB	m					
+7E3776AB	m	07CE1E61	pressed			000476
+7E3776AB	m	E9094BA0	pressed			000476
+7E3776AB	m	F84FA74F	object	slots C:1,cbA:1		000476
+7E3776AB	m	D2047988	value			000476
+7E3776AB	m	A987235F	value			000476
+7E3776AB	m	E9094BA0	debounce			000476
+7E3776AB	m	F84FA74F	pressed			000476
+7E3776AB	m	CF8A4ECA	object	slots C:1,cbA:1		000476
+7E3776AB	m	CF8A4ECA	object	slots C:1,D:1,17:1,cbA:1		000476
+7E3776AB	m	F84FA74F	object	slots C:1,D:1		000476
+7E3776AB	m	D82E0BD2	object	slots C:1		000476
+7E3776AB	m	4A903C11	object	slots C:1		000476
+7E3776AB	m	E31C6A41	object	slots C:1		000476
+7E3776AB	m	F84FA74F	debounce			000476
+7E3776AB	m	4D8FB4C1	object	slots C:1,D:2		000476
+7E3776AB	m	FDA83190	object	slots C:1,D:2		000476
+7E3776AB	m	F84FA74F	object	slots C:1,cb4:2		000476
+7E3776AB	m	89EA3FA5	object	slots C:1,D:3,cb6:1		000476
+835BAFC9	m					
+84861FC0	m					
+84861FC0	m	FDA83190	value			000742
+84861FC0	m	4D8FB4C1	value			000742
+84861FC0	m	FDA83190	value	bgt 0.75		000742
+84861FC0	m	FDA83190	value	blt -0.75		000742
+84861FC0	m	4D8FB4C1	value	bgt 0.75		000742
+84861FC0	m	4D8FB4C1	value	bge -0.75		000742
+84861FC0	m	FDA83190	value	ble -0.75		000742
+84861FC0	m	FDA83190	value	bge 0.75		000742
+84861FC0	m	4D8FB4C1	value	ble -0.75		000742
+84861FC0	m	4D8FB4C1	value	bge 0.75		000742
+84861FC0	m	B2F377E8	just_pressed			000742
+85CC2F50	m					
+85CC2F50	m	E9094BA0	pressed			000476
+85CC2F50	m	F84FA74F	object	slots C:1,cbA:1		000476
+85CC2F50	m	E9094BA0	debounce			000476
+85CC2F50	m	F84FA74F	pressed			000476
+85CC2F50	m	F84FA74F	object	slots C:1,D:1		000476
+85CC2F50	m	F84FA74F	debounce			000476
+85CC2F50	m	F84FA74F	object	slots C:1,cb4:2		000476
+8F9C561C	m					
+8F9C561C	m	E9094BA0	pressed			000476
+8F9C561C	m	D2047988	value			000476
+8F9C561C	m	A987235F	value			000476
+8F9C561C	m	E9094BA0	debounce			000476
+8F9C561C	m	37933367	object	slots 		000476
+8F9C561C	m	D82E0BD2	object	slots C:1		000476
+8F9C561C	m	4A903C11	object	slots C:1		000476
+8F9C561C	m	E31C6A41	object	slots C:1		000476
+8F9C561C	m	4D8FB4C1	object	slots C:1,D:2		000476
+8F9C561C	m	FDA83190	object	slots C:1,D:2		000476
+929E0A34	b					
+93115BE1	m					
+93115BE1	m	E9094BA0	pressed			000476
+93115BE1	m	F84FA74F	object	slots C:1,cbA:1		000476
+93115BE1	m	E9094BA0	debounce			000476
+93115BE1	m	F84FA74F	pressed			000476
+93115BE1	m	F84FA74F	object	slots C:1,D:1		000476
+93115BE1	m	F84FA74F	debounce			000476
+93115BE1	m	F84FA74F	object	slots C:1,cb4:2		000476
+947A35E5	b					
+94E39516	m					
+94E39516	m	B9F544B0	pressed			000167(clubvideo)
+94E39516	m	6E1F639B	pressed			000167(clubvideo)
+94E39516	m	D1887B3F	pressed			000167(clubvideo)
+94E39516	m	65D24C98	pressed			000167(clubvideo)
+94E39516	m	CE668FED	pressed	or:6E1F639B,D1887B3F,65D24C98		000167(clubvideo)
+94E39516	m	63A0D258	pressed			000167(clubvideo)
+94E64ADA	b					
+94E64ADA	b	4D8FB4C1	value			000007
+94E64ADA	b	A987235F	value	ble 0.05		000007
+94E64ADA	b	A987235F	value	bge -0.05		000007
+94E64ADA	b	A987235F	value			000437(skymessagechamber)
+94E64ADA	b	D2047988	value			000437(skymessagechamber)
+94E64ADA	b	FDA83190	value			000437(skymessagechamber)
+94E64ADA	b	4D8FB4C1	just_pressed			000437(skymessagechamber)
+94E64ADA	b	FDA83190	just_pressed			000437(skymessagechamber)
+94E64ADA	b	FDA83190	value	ble 0		discoverables(discoverables)
+94E64ADA	b	FDA83190	object	slots 		discoverables(discoverables)
+94E64ADA	b	4D8FB4C1	object	slots 		discoverables(discoverables)
+956D3CAE	m					
+9C086080	b					
+9C086080	b	A987235F	value			000639(clublaunchparty)
+9C086080	b	D2047988	value			000639(clublaunchparty)
+9C086080	b	B2915FE0	value			000639(clublaunchparty)
+9C086080	b	A987235F	value	bgt 0.5;ble 0.5		000639(clublaunchparty)
+9E94EF21	m					
+9E94EF21	m	07CE1E61	value	bgt 0.1		000234(moneykidnap)
+9E94EF21	m	5B9FD4E2	value	bgt 0.1		000234(moneykidnap)
+9F0FB819	m					
+9F0FB819	m	07B8BEAF	object	slots 12:9,14:1,1A:9,1B:15,21:3		000379(stuntinfluencer)
+9FD6C80B	m					
+9FD6C80B	m	E9094BA0	pressed			000476
+9FD6C80B	m	F84FA74F	object	slots C:1,cbA:1		000476
+9FD6C80B	m	E9094BA0	debounce			000476
+9FD6C80B	m	F84FA74F	pressed			000476
+9FD6C80B	m	F84FA74F	object	slots C:1,D:1		000476
+9FD6C80B	m	F84FA74F	debounce			000476
+9FD6C80B	m	F84FA74F	object	slots C:1,cb4:2		000476
+A1239F2B	b					
+A21D5243	b	4D8FB4C1	value			000481
+A21D5243	b	FDA83190	value	cge 0.8		000481
+A21D5243	b	A987235F	value			000481
+A21D5243	b	D2047988	value			000481
+A21D5243	b	0541FA94	just_pressed			000481
+A21D5243	b	0722E90E	just_pressed			000481
+A21D5243	b	E3BF959B	just_pressed			000481
+A21D5243	b	C02D8EB5	just_pressed			000481
+A21D5243	b	09F2184E	just_released			000481
+A46A58A8	m					
+AB2B3010	m					
+AB2B3010	m	07CE1E61	just_pressed			000742
+AD326389	m					
+AD326389	m	597C337F	prompt			shared(shared)
+AD326389	m	B2915FE0	value			shared(shared)
+AD326389	m	597C337F	value	ble 0.001;bgt 0.001		shared(shared)
+AD326389	m	53296B75	pressed			shared(shared)
+AD326389	m	AABDB7DE	object	slots C:1,cbA:1		shared(shared)
+AD326389	m	E9094BA0	object	slots C:1,cbA:1		shared(shared)
+AD326389	m	B2915FE0	object	slots C:1,cb4:2		shared(shared)
+AD326389	m	597C337F	object	slots C:1,cb4:2		shared(shared)
+AD326389	m	A5FB9DC0	object	slots C:1,cb2:1		shared(shared)
+AD326389	m	390937FC	object	slots C:1,cb2:1		shared(shared)
+AD326389	m	914F6EDD	object	slots C:1,cb2:1		shared(shared)
+AD326389	m	0A1E5701	object	slots C:1,cb2:1		shared(shared)
+AD326389	m	53296B75	object	slots C:1,cbA:1		shared(shared)
+AD326389	m	597C337F	value			shared(shared)
+AD326389	m	53296B75	object	slots 		shared(shared)
+B30BCC01	b					
+B3960D38	b					
+B452C1DA	m					
+B452C1DA	m	4F754720	value			000476
+B452C1DA	m	B2F45B72	value			000476
+B452C1DA	m	EAFAD9BA	value			000476
+B452C1DA	m	E9094BA0	pressed			000476
+B452C1DA	m	F84FA74F	object	slots C:1,cbA:1		000476
+B452C1DA	m	D2047988	value			000476
+B452C1DA	m	A987235F	value			000476
+B452C1DA	m	E9094BA0	debounce			000476
+B452C1DA	m	B2F45B72	value	bne 0;beq 0		000476
+B452C1DA	m	F84FA74F	pressed			000476
+B452C1DA	m	CF8A4ECA	object	slots C:1,cbA:1		000476
+B452C1DA	m	CF8A4ECA	object	slots C:1,D:1,17:1,cbA:1		000476
+B452C1DA	m	F84FA74F	object	slots C:1,D:1		000476
+B452C1DA	m	D82E0BD2	object	slots C:1		000476
+B452C1DA	m	4A903C11	object	slots C:1		000476
+B452C1DA	m	E31C6A41	object	slots C:1		000476
+B452C1DA	m	F84FA74F	debounce			000476
+B452C1DA	m	4AE7569E	debounce			000476
+B452C1DA	m	4D8FB4C1	object	slots C:1,D:2		000476
+B452C1DA	m	FDA83190	object	slots C:1,D:2		000476
+B452C1DA	m	F84FA74F	object	slots C:1,cb4:2		000476
+B452C1DA	m	4D8FB4C1	value	bne 0		000698
+B452C1DA	m	FDA83190	value	beq 0		000698
+B546EC44	m					
+B6FC7D5C	m					
+B74AEA13	m					
+B74AEA13	m	B9F544B0	pressed			000167(clubvideo)
+B74AEA13	m	63A0D258	pressed			000167(clubvideo)
+B8A70C2E	b	4D8FB4C1	value			000481
+B8A70C2E	b	FDA83190	value			000481
+B8A70C2E	b	0541FA94	just_pressed			000481
+B8A70C2E	b	0722E90E	just_pressed			000481
+B8A70C2E	b	E3BF959B	just_pressed			000481
+B8A70C2E	b	C02D8EB5	just_pressed			000481
+B8A70C2E	b	09F2184E	just_released			000481
+BF89D293	m					
+BF89D293	m	E9094BA0	pressed			000476
+BF89D293	m	F84FA74F	object	slots C:1,cbA:1		000476
+BF89D293	m	E9094BA0	debounce			000476
+BF89D293	m	F84FA74F	pressed			000476
+BF89D293	m	F84FA74F	object	slots C:1,D:1		000476
+BF89D293	m	F84FA74F	debounce			000476
+BF89D293	m	F84FA74F	object	slots C:1,cb4:2		000476
+C2379BBE	b					
+C2379BBE	b	07CE1E61	pressed			000625
+C2379BBE	b	A987235F	value			000625
+C2379BBE	b	D2047988	value			000625
+C3914FE8	m					
+C8A2CAC4	b	81D9D978	just_pressed			ArcadeGameSurvivor
+C8A2CAC4	b	1CFAE93B	just_pressed			ArcadeGameSurvivor
+C8A2CAC4	b	4D8FB4C1	value			ArcadeGameSurvivor
+C8A2CAC4	b	FDA83190	value			ArcadeGameSurvivor
+C8A2CAC4	b	A987235F	value			ArcadeGameSurvivor
+C8A2CAC4	b	09F2184E	just_released			ArcadeGameSurvivor
+C90EFCC4	m					
+C90EFCC4	m	F84FA74F	object	slots C:1,cbA:1		000569(shared.story000)
+C90EFCC4	m	F84FA74F	pressed			000569(shared.story000)
+CE572A8F	m					
+CE572A8F	m	A987235F	value			000167(clubvideo)
+CE572A8F	m	D2047988	value	ble -0.01;clt 0.01;ble -0.01		000167(clubvideo)
+D5647DB9	b					
+D8F9E406	b					
+DB310406	b					
+DC45D1F4	m					
+DC45D1F4	m	4D8FB4C1	value			000486(coastguardraid)
+DC45D1F4	m	FDA83190	value			000486(coastguardraid)
+DC45D1F4	m	A987235F	pressed			000486(coastguardraid)
+DC45D1F4	m	D2047988	pressed			000486(coastguardraid)
+DC45D1F4	m	07B8BEAF	value	prop		000486(coastguardraid)
+DC45D1F4	m	F84FA74F	pressed			000486(coastguardraid)
+E12BDD1B	b					
+E2A0C887	m					
+E2A0C887	m	4F754720	value			000476
+E2A0C887	m	B2F45B72	value			000476
+E2A0C887	m	F84FA74F	object	slots C:1,cbA:1		000476
+E2A0C887	m	B2F45B72	value	bne 0;beq 0		000476
+E2A0C887	m	F84FA74F	pressed			000476
+E2A0C887	m	F84FA74F	object	slots C:1,D:1		000476
+E2A0C887	m	D82E0BD2	object	slots C:1		000476
+E2A0C887	m	4A903C11	object	slots C:1		000476
+E2A0C887	m	E31C6A41	object	slots C:1		000476
+E2A0C887	m	F84FA74F	debounce			000476
+E2A0C887	m	F84FA74F	object	slots C:1,cb4:2		000476
+E2BCD8ED	m					
+EB1B5D31	m					
+EB1B5D31	m	1C698089	just_pressed			000569(shared.story000)
+EB1B5D31	m	1C698089	object	slots C:1,cbA:1		000569(shared.story000)
+EB1B5D31	m	8E0362ED	object	slots C:1,cbA:1		000569(shared.story000)
+EC658ED7	m					
+EC658ED7	m	B2915FE0	value			000375
+EC658ED7	m	597C337F	value			000375
+EC658ED7	m	A65EBAB4	value			000375
+EC658ED7	m	1C698089	value			000375
+EC658ED7	m	DEB34313	value			000375
+EC658ED7	m	8E0362ED	value	blt -0.75;ble 0.75		000375
+EDE0FF46	m					
+EDE0FF46	m	5B9FD4E2	pressed			BillionairePenthouse(billionairepenthouse)
+F1252C90	b					
+F1252C90	b	26E9CD17	value	beq 1		000168(meditationminigame)
+F1252C90	b	2B314A1E	value	beq 1		000168(meditationminigame)
+F1E50A18	m					
+F1E50A18	m	6BE9C207	pressed			000167(clubvideo)
+F1E50A18	m	8A7B8833	pressed			000167(clubvideo)
+F1E50A18	m	4D8FB4C1	value			000167(clubvideo)
+F1E50A18	m	FDA83190	value			000167(clubvideo)
+F1E50A18	m	A987235F	value			000167(clubvideo)
+F1E50A18	m	D2047988	value	ble -0.01;clt 0.01;ble -0.01		000167(clubvideo)
+F4FDC93B	b					
+FA71412B	b					

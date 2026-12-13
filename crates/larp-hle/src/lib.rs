@@ -44,6 +44,9 @@ pub mod inputnames;
 mod registry;
 pub mod rainrange;
 pub mod keymap;
+/// Offline simulation of the keyboard and mouse against every minigame (tests only).
+#[cfg(test)]
+mod minigamesim;
 pub mod keymapscreen;
 pub mod keymaprow;
 #[cfg(any(test, feature = "probes"))]

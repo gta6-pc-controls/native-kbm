@@ -80,8 +80,8 @@ thread_local! {
     /// The prompt `0x47e480` / `0xb1ea80` is filling on this thread (their `rdx`).
     static WORLD: Cell<usize> = const { Cell::new(0) };
     /// `0xb1ea80`'s widget / `0x47e480`'s world prompt (their `rcx`) on this
-    /// thread, for the prompt life probe (`crate::promptlife`).
-    #[cfg(feature = "probes")]
+    /// thread: the world prompt's frame stamp ends a `@shown` route
+    /// (`crate::keymap::note_prompt_world`); both for the prompt life probe.
     static OWNER: Cell<(usize, usize)> = const { Cell::new((0, 0)) };
 }
 
@@ -101,28 +101,24 @@ unsafe extern "C" fn prompt_text_hook(prompt: usize, a2: usize, a3: usize, a4: u
 /// In place of `0x47e480`: notes the prompt it fills for this thread, then the title's.
 unsafe extern "C" fn world_prompt_hook(world: usize, prompt: usize, a3: usize, a4: usize) {
     let before = WORLD.with(|p| p.replace(prompt));
-    #[cfg(feature = "probes")]
     let owner = OWNER.with(|o| o.replace((0, world)));
     let original = ORIGINAL_WORLD_PROMPT.load(Ordering::Acquire);
     // SAFETY: the detour stored the copy before the hook could be reached;
     // the title's arguments (the 4th register is passed through unread).
     unsafe { std::mem::transmute::<usize, PromptTextFn>(original)(world, prompt, a3, a4) };
     WORLD.with(|p| p.set(before));
-    #[cfg(feature = "probes")]
     OWNER.with(|o| o.set(owner));
 }
 
 /// In place of `0xb1ea80`: notes the prompt (its `rdx`) for this thread, then the title's.
 unsafe extern "C" fn prompt_text_2_hook(widget: usize, prompt: usize, a3: usize, a4: usize) {
     let before = WORLD.with(|p| p.replace(prompt));
-    #[cfg(feature = "probes")]
     let owner = OWNER.with(|o| o.replace((widget, 0)));
     let original = ORIGINAL_PROMPT_TEXT_2.load(Ordering::Acquire);
     // SAFETY: the detour stored the copy before the hook could be reached;
     // the title's arguments (the 4th register is passed through unread).
     unsafe { std::mem::transmute::<usize, PromptTextFn>(original)(widget, prompt, a3, a4) };
     WORLD.with(|p| p.set(before));
-    #[cfg(feature = "probes")]
     OWNER.with(|o| o.set(owner));
 }
 
@@ -136,6 +132,7 @@ unsafe extern "C" fn action_token_hook(records: usize, user_now: usize, out: *mu
     let hash = if out.is_null() { 0 } else { unsafe { out.read_unaligned() } };
     if hash != 0 && crate::keymap::prompt_watched(hash) {
         crate::keymap::note_prompt(hash, &prompt_text_now());
+        crate::keymap::note_prompt_world(hash, OWNER.with(Cell::get).1);
         // The prompt life probe (`input-probes` builds, `LARP_PROMPT_LIFE_PROBE=1`).
         #[cfg(feature = "probes")]
         if crate::promptlife::active() {
@@ -144,8 +141,6 @@ unsafe extern "C" fn action_token_hook(records: usize, user_now: usize, out: *mu
             crate::promptlife::note(
                 hash,
                 &[
-                    (Kind::Prompt, PROMPT.with(Cell::get)),
-                    (Kind::Prompt, WORLD.with(Cell::get)),
                     (Kind::Widget, widget),
                     (Kind::World, world),
                 ],

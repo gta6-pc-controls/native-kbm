@@ -1217,6 +1217,88 @@ const GAMEPLAY_READERS: [(usize, &str); 7] = [
     (0x056c_5ccf, "0x56c5bb0 (a fired action: state 7 or fired)"),
 ];
 
+/// The return address of `0x50c3c0`'s `0x50c420` call (RVA). Its two callers
+/// are the title's per-frame test of an interaction option
+/// (`0x36d9460(_, option, _)`: the option's action `{u16 id, u8 user}` at
+/// `+0x2e8`, read with `+0xdc & 0x10`; the options a script adds with
+/// `_ADD_INTERACTION_OPTION`, as the item inspection's "back", "take" and
+/// "keep all", `shared` 0x87CA1D) and `0x36dace0`, which that test runs
+/// first. A lookup from here is an interaction option the title tests now.
+const OPTION_TEST_READ: usize = 0x0050_c3eb;
+
+/// The keys whose interaction option makes Esc that option's
+/// (`KEY_ESCAPE`): the title's own "back" on the keyboard.
+const ESC_OPTION_KEY: u32 = crate::keymap::KEY_ESCAPE;
+
+/// An option tested this many frames ago or less is still up when Esc is
+/// pressed (the title tests the ones up every frame).
+const ESC_OPTION_FRAMES: u64 = 3;
+
+/// The last interaction option on Esc the title tested: `frame + 1` (0 =
+/// none yet) and the action's hash.
+static ESC_OPTION_FRAME: AtomicU64 = AtomicU64::new(0);
+static ESC_OPTION_ACTION: AtomicU32 = AtomicU32::new(0);
+
+/// An option of these bindings is on Esc: one of them is live with Esc as
+/// an input.
+fn on_esc(seen: &[Option<BindingSeen>]) -> bool {
+    seen.iter().flatten().any(|b| b.live && b.inputs.contains(&ESC_OPTION_KEY))
+}
+
+/// Notes an interaction option the title tests now (`0x50c3c0`'s lookup,
+/// [`OPTION_TEST_READ`]) when it is on Esc ([`on_esc`]).
+fn note_option_tested(id: u16, user: u8, seen: &[Option<BindingSeen>]) {
+    let action = action_hash(id, user).unwrap_or(0);
+    if action != 0 {
+        let mut tested = OPTIONS_TESTED.lock().unwrap_or_else(|e| e.into_inner());
+        if tested.len() >= MOST_OPTIONS_TESTED && !tested.contains_key(&action) {
+            tested.clear();
+        }
+        tested.insert(action, larp_gpu::frame::current() + 1);
+    }
+    if !on_esc(seen) {
+        return;
+    }
+    let before = ESC_OPTION_ACTION.swap(action, Ordering::Relaxed);
+    ESC_OPTION_FRAME.store(larp_gpu::frame::current() + 1, Ordering::Relaxed);
+    if before != action {
+        tracing::info!(
+            action = crate::actionnames::action_by_hash(action).map_or_else(|| format!("{action:#010x}"), str::to_owned),
+            id,
+            user,
+            frame = larp_gpu::frame::current(),
+            "prompt icons: an interaction option on Esc is up (the title tests it every frame): Esc goes to it while it is (rule R3)"
+        );
+    }
+}
+
+/// Every interaction option's action the title tested ([`OPTION_TEST_READ`])
+/// with the keyboard and mouse in use: `frame + 1` of its last test.
+static OPTIONS_TESTED: LazyLock<Mutex<HashMap<u32, u64>>> = LazyLock::new(|| Mutex::new(HashMap::new()));
+const MOST_OPTIONS_TESTED: usize = 1024;
+
+/// The title tested an interaction option of `action` in the last `frames`
+/// frames (it tests the ones up every frame): the option's prompt is up,
+/// no clock. Only seen with the keyboard and mouse in use (the lookup hook
+/// arms then); `false` for an action never tested.
+pub(crate) fn option_tested_within(action: u32, frames: u64) -> bool {
+    let noted = OPTIONS_TESTED.lock().unwrap_or_else(|e| e.into_inner()).get(&action).copied().unwrap_or(0);
+    noted != 0 && larp_gpu::frame::current().saturating_sub(noted - 1) <= frames
+}
+
+/// `noted` (`frame + 1` of the last test, 0 = none) is at most
+/// [`ESC_OPTION_FRAMES`] before `now`.
+fn option_up(noted: u64, now: u64) -> bool {
+    noted != 0 && now.saturating_sub(noted - 1) <= ESC_OPTION_FRAMES
+}
+
+/// Rule R3: the action of an interaction option on Esc that the title
+/// tested in the last frames ([`note_option_tested`]), if any.
+pub(crate) fn esc_option_now() -> Option<u32> {
+    option_up(ESC_OPTION_FRAME.load(Ordering::Relaxed), larp_gpu::frame::current())
+        .then(|| ESC_OPTION_ACTION.load(Ordering::Relaxed))
+}
+
 /// The gameplay reader at `rva` ([`GAMEPLAY_READERS`]).
 fn gameplay_reader(rva: usize) -> Option<&'static str> {
     GAMEPLAY_READERS.iter().find(|&&(at, _)| at == rva).map(|&(_, what)| what)
@@ -1701,6 +1783,9 @@ unsafe fn put_key_binding_first(armed: Armed, key: usize, vector: usize) {
         let seen: Vec<Option<BindingSeen>> = (0..count)
             .map(|i| title_read::<usize>(entries + i * 16 + 8).and_then(|b| binding_seen(b)))
             .collect();
+        if !armed.icon && armed.caller == OPTION_TEST_READ {
+            note_option_tested(id, user, &seen);
+        }
         let tables = key_tables();
         let order = action_hash(id, user)
             .zip(tables.as_deref())
@@ -2636,6 +2721,32 @@ pub unsafe fn install(base: usize) {
 mod tests {
     use super::is_key_or_mouse;
     use super::{BindingSeen, gameplay_pick, gameplay_reader};
+
+    /// Rule R3: an interaction option is on Esc when one of its bindings is
+    /// live with Esc (the inspection's back: `[1] KEY_ESCAPE` of
+    /// INPUT_GAME_MENU_CANCEL, 13/12); a dead Esc binding or another key is not.
+    #[test]
+    fn an_option_is_on_esc_only_with_a_live_esc_binding() {
+        use super::{ESC_OPTION_KEY, on_esc};
+        let binding = |live: bool, inputs: Vec<u32>| {
+            Some(BindingSeen { live, state: 4, fired: false, params: inputs.clone(), keys: inputs.clone(), inputs })
+        };
+        assert!(on_esc(&[binding(false, vec![]), binding(true, vec![ESC_OPTION_KEY])]));
+        assert!(!on_esc(&[binding(true, vec![]), binding(false, vec![ESC_OPTION_KEY])]), "its Esc binding is not live");
+        assert!(!on_esc(&[binding(true, vec![0x0d])]), "Enter");
+        assert!(!on_esc(&[None]));
+    }
+
+    /// Rule R3 lasts while the title tests the option: up to
+    /// `ESC_OPTION_FRAMES` frames after its last test, never before one.
+    #[test]
+    fn an_esc_option_is_up_for_a_few_frames_after_its_last_test() {
+        use super::{ESC_OPTION_FRAMES, option_up};
+        assert!(!option_up(0, 100), "never tested");
+        assert!(option_up(101, 100), "tested this frame");
+        assert!(option_up(101, 100 + ESC_OPTION_FRAMES));
+        assert!(!option_up(101, 101 + ESC_OPTION_FRAMES), "the option went away");
+    }
 
     /// The weapon wheel's use prompt: the click's icon goes after the key's
     /// (two icons), only with the key drawn, room in the list, and not twice.

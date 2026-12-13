@@ -558,6 +558,8 @@ unsafe extern "C" fn tick_hook() {
     if crate::actionprobe::active() {
         crate::actionprobe::tick();
     }
+    // The `@shown` routes built on foot end with their world prompt's frame stamp.
+    crate::keymap::prompt_world_tick();
     // The prompt life probe (`input-probes` builds, `LARP_PROMPT_LIFE_PROBE=1`).
     #[cfg(feature = "probes")]
     if crate::promptlife::active() {
@@ -1406,17 +1408,31 @@ static ESC_BY_CURSOR: LazyLock<bool> =
 
 /// Where Esc goes now (`KEY_ESCAPE` = a screen's "back", `KEY_ESC_GAME` =
 /// the pause) and why. Rule R2 from the title's data and the contexts on
-/// (`crate::contextprobe`); while those are not read (no mapper hook) or
-/// with `LARP_ESC_ROUTE=cursor`, the cursor contexts.
+/// (`crate::contextprobe`); where R2 finds no "back", rule R3: an
+/// interaction option on Esc that the title tests now
+/// (`crate::prompticons::esc_option_now`: the item inspection's back,
+/// INPUT_GAME_MENU_CANCEL, with no context of its own on); while the
+/// contexts are not read (no mapper hook) or with `LARP_ESC_ROUTE=cursor`,
+/// the cursor contexts.
 pub(crate) fn esc_route() -> (u32, String) {
     use crate::keymap::{KEY_ESCAPE, KEY_ESC_GAME};
     if !*ESC_BY_CURSOR
         && let Some(route) = crate::contextprobe::esc_route_now()
     {
+        if route.is_none()
+            && let Some(action) = crate::prompticons::esc_option_now()
+        {
+            return (KEY_ESCAPE, esc_option_text(action));
+        }
         let param = if route.is_some() { KEY_ESCAPE } else { KEY_ESC_GAME };
         return (param, format!("rule R2 (data): {}", crate::contextprobe::esc_route_text(Some(route))));
     }
     let menu = crate::contextprobe::cursor_context_active();
+    if !menu
+        && let Some(action) = crate::prompticons::esc_option_now()
+    {
+        return (KEY_ESCAPE, esc_option_text(action));
+    }
     (
         if menu { KEY_ESCAPE } else { KEY_ESC_GAME },
         format!(
@@ -1424,6 +1440,14 @@ pub(crate) fn esc_route() -> (u32, String) {
             crate::contextprobe::cursor_context_source(),
             if menu { "a menu with the cursor is on" } else { "no menu with the cursor" }
         ),
+    )
+}
+
+/// Rule R3's reason, for the Esc line.
+fn esc_option_text(action: u32) -> String {
+    format!(
+        "rule R3 (prompt): back: {} (an interaction option on Esc the title tests now; no context on has an Esc 'back')",
+        crate::actionnames::action_by_hash(action).map_or_else(|| format!("{action:#010x}"), str::to_owned)
     )
 }
 
@@ -1604,13 +1628,27 @@ struct Analog {
     on: [bool; 5],
     held_over: [bool; 5],
     last: Option<Instant>,
+    /// The analog button pressed last (the wheel sets its value).
+    last_pressed: Option<usize>,
+    /// The tenth of the full press last logged per button (and whether it was set by the wheel).
+    logged: [(i8, bool); 5],
+    /// Whether the title waits for each button's release (`crate::triggerpressure::Rearm`).
+    rearm: [crate::triggerpressure::Rearm; 5],
 }
 static ANALOG: Mutex<Analog> = Mutex::new(Analog {
-    ramp: [crate::triggerpressure::Ramp { level: 0.0 }; 5],
+    ramp: [crate::triggerpressure::Ramp { level: 0.0, set: false }; 5],
     on: [false; 5],
     held_over: [false; 5],
     last: None,
+    last_pressed: None,
+    logged: [(-1, false); 5],
+    rearm: [crate::triggerpressure::Rearm::new(); 5],
 });
+/// Lines of the values sent (`LARP_TRIGGER_PRESSURE_LINES`, default 400).
+static ANALOG_LEVEL_LINES_MAX: LazyLock<u64> = LazyLock::new(|| {
+    std::env::var("LARP_TRIGGER_PRESSURE_LINES").ok().and_then(|v| v.trim().parse().ok()).unwrap_or(400)
+});
+static ANALOG_LEVEL_LINES: AtomicU64 = AtomicU64::new(0);
 /// The value sender's kept value per button (it compares, then writes it).
 static ANALOG_STORED: [AtomicU32; 5] = [const { AtomicU32::new(0) }; 5];
 static ANALOG_LINES: AtomicU64 = AtomicU64::new(0);
@@ -1685,12 +1723,24 @@ unsafe extern "C" fn kbm_update_hook(device: usize, arg: usize) {
     let want = if focus_ours { mouse.down | mouse.pressed } else { 0 };
     const BUTTONS: [u8; 5] = [BUTTON_LEFT, BUTTON_RIGHT, BUTTON_MIDDLE, BUTTON_X1, BUTTON_X2];
     // A trigger's partial pressure (`crate::triggerpressure`): a button bound to a pad trigger in a
-    // minigame on now goes as a value that rises while held and falls while up.
+    // minigame on now goes as a value, stepped at every update of the device: it rises while held
+    // (or holds where the wheel set it) and is 0 once let go.
     let cfg = *crate::triggerpressure::CONFIG;
     let mut analog = ANALOG.lock().unwrap_or_else(|e| e.into_inner());
     let now_at = Instant::now();
     let dt = analog.last.replace(now_at).map_or(0.0, |t| now_at.duration_since(t).as_secs_f32());
     let on_now = if cfg.on && crate::keymap::live() { contexts_on() } else { Vec::new() };
+    // While an analog button is held the wheel's notches set its value (they are not keys then).
+    let held_analog = (0..5).filter(|&i| analog.on[i] && want & BUTTONS[i] != 0).collect::<Vec<_>>();
+    let mut notches = 0i32;
+    if !held_analog.is_empty() && focus_ours {
+        while input_state::take_notch(true) {
+            notches += 1;
+        }
+        while input_state::take_notch(false) {
+            notches -= 1;
+        }
+    }
     for (i, bit) in BUTTONS.into_iter().enumerate() {
         let down = want & bit != 0;
         let param = MOUSE_LEFT + i as u32;
@@ -1719,15 +1769,66 @@ unsafe extern "C" fn kbm_update_hook(device: usize, arg: usize) {
                     button = %param_label(param),
                     analog = analog_now,
                     rise = cfg.rise,
-                    fall = cfg.fall,
+                    step = cfg.step,
                     frame = larp_gpu::frame::current(),
                     "native kbm: trigger pressure: the button goes as a pad trigger's value (a minigame's trigger) or as a key again"
                 );
             }
         }
         if analog.on[i] {
-            let level = analog.ramp[i].step(down, dt, &cfg);
+            if down && sent.buttons & bit == 0 && analog.ramp[i].level == 0.0 {
+                analog.last_pressed = Some(i);
+            }
+            let wheel = if analog.last_pressed.filter(|&p| held_analog.contains(&p)).unwrap_or(usize::MAX) == i
+                || (held_analog.len() == 1 && held_analog[0] == i)
+            {
+                notches
+            } else {
+                0
+            };
+            let mut level = analog.ramp[i].step(down, dt, wheel, &cfg);
+            // The title waiting for the trigger's release (its action on and reading 0 while we
+            // send a value: a debounce of the script's): back to 0, the next update presses again.
+            // Every trigger action the button reaches there: only those ON count, any of them above 0
+            // is the button counting (`crate::triggerpressure::title_reads`).
+            let state = if down && cfg.rearm {
+                let states: Vec<_> = crate::keymap::analog_trigger_actions(param, &on_now)
+                    .into_iter()
+                    .map(|h| crate::triggerpressure::action_state(base, h))
+                    .collect();
+                crate::triggerpressure::title_reads(&states)
+            } else {
+                None
+            };
+            if analog.rearm[i].observe(level, state) {
+                analog.ramp[i].rearm();
+                level = 0.0;
+                if ANALOG_LINES.fetch_add(1, Ordering::Relaxed) < ANALOG_LINES_MAX {
+                    tracing::info!(
+                        button = %param_label(param),
+                        frame = larp_gpu::frame::current(),
+                        "native kbm: trigger pressure: the title reads 0 while the button sends a value (it waits for a release): re-armed to 0, the next update presses again"
+                    );
+                }
+            }
             let flags = crate::triggerpressure::flags_for(level);
+            let tenth = (level * 10.0) as i8;
+            let set = analog.ramp[i].set;
+            if (tenth, set) != analog.logged[i] {
+                analog.logged[i] = (tenth, set);
+                if ANALOG_LEVEL_LINES.fetch_add(1, Ordering::Relaxed) < *ANALOG_LEVEL_LINES_MAX {
+                    tracing::info!(
+                        button = %param_label(param),
+                        held = down,
+                        level,
+                        set_by_wheel = set,
+                        notches = wheel,
+                        flags,
+                        frame = larp_gpu::frame::current(),
+                        "native kbm: trigger pressure: value sent (a line per tenth of the press)"
+                    );
+                }
+            }
             // SAFETY: the title's value sender (bytes compared at install) with our kept value for
             // this button (it compares, then writes it), on the mapper's thread in the device's
             // update; the event is the key sender's with the ramp's value.

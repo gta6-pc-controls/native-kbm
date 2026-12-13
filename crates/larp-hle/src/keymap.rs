@@ -524,11 +524,25 @@ fn alias_for(key: u32, route: &Route) -> Option<u32> {
 /// ([`overlay_route`]).
 static ROUTE_OWNERS: LazyLock<Mutex<HashMap<u32, Vec<(u32, Vec<u32>)>>>> = LazyLock::new(|| Mutex::new(HashMap::new()));
 
+/// The aliases of the shared prompt routes (`+KEY:MARKER`) on a stick, per (key, the stick's pad
+/// base: `PAD_RY`), as the last [`register_routes`] gave them: an unrouted half of the same stick on
+/// that key goes on them too ([`slot_params`]). The pad moves both: tilting the right stick down
+/// moves `INPUT_MINIGAME_FISHING_RIGHT_AXIS_Y` and `..._RIGHT_AXIS_DOWN_ONLY` together, and under
+/// the reel's `CTX_REEL` prompt S went only to the first (13/12, family F5).
+static SHARED_STICK_ALIASES: LazyLock<Mutex<HashMap<(u32, String), Vec<u32>>>> = LazyLock::new(|| Mutex::new(HashMap::new()));
+
+/// The stick of a pad source (`PAD_RY/0` -> `PAD_RY`), `None` for a button.
+fn stick_base(pad: &str) -> Option<&str> {
+    let base = pad.split('/').next()?;
+    matches!(base, "PAD_LX" | "PAD_LY" | "PAD_RX" | "PAD_RY").then_some(base)
+}
+
 /// Gives the aliases of every routed key of `bindings` (before planning or
 /// checking: an unrouted binding of a routed key goes on its context
 /// aliases too) and notes the prompt routes' actions and markers.
 fn register_routes(bindings: &[Binding]) {
     let mut owners: HashMap<u32, Vec<(u32, Vec<u32>)>> = HashMap::new();
+    let mut sticks: HashMap<(u32, String), Vec<u32>> = HashMap::new();
     for b in bindings {
         if let Some(r) = &b.route {
             for &k in b.keys.iter().flatten().filter(|&&k| r.applies_to(k)) {
@@ -542,7 +556,13 @@ fn register_routes(bindings: &[Binding]) {
             }
         }
         if let Some((key, rule)) = &b.prompt_route {
-            alias_for(*key, &prompt_route_of(b.action_hash));
+            let alias = alias_for(*key, &prompt_route_of(b.action_hash));
+            if let (true, Some(alias), Some(base)) = (b.prompt_shared, alias, stick_base(&b.pad)) {
+                let list = sticks.entry((*key, base.to_owned())).or_default();
+                if !list.contains(&alias) {
+                    list.push(alias);
+                }
+            }
             // `MARKER@MS`: the rule's own window (a prompt the title rebuilds
             // less often than "Arrombar"); `MARKER@ctx=HASH[,HASH]`: on screen
             // while one of those contexts is on, once built since it came on
@@ -571,6 +591,7 @@ fn register_routes(bindings: &[Binding]) {
         }
     }
     *ROUTE_OWNERS.lock().unwrap_or_else(|e| e.into_inner()) = owners;
+    *SHARED_STICK_ALIASES.lock().unwrap_or_else(|e| e.into_inner()) = sticks;
 }
 
 /// Column 16's rule after the key: `MARKER`, `MARKER@MS` (its own window,
@@ -632,13 +653,206 @@ fn shown_while_built(ago: u64, window: u64, built_in: &[u32], on: &[u32], on_for
     built_in.iter().all(|&c| context_held(c, ago, on, on_for))
 }
 
+/// A `@shown` prompt built with only the base contexts on, drawn in the world
+/// (`0x47e480`'s `rcx`): the title stamps the world prompt at `+0xc78` with
+/// its frame count every frame while it is on screen (13/12, VODKA 0.7.0,
+/// the safe drill's "Try again (R)": `+0xc78` 0x23db3 -> 0x23db4 -> ... one
+/// per update, `crate::promptlife`). The stamp standing still for
+/// [`STAMP_STILL_GONE`] updates in a row (or the object unreadable) is the
+/// prompt gone: no clock.
+const WORLD_STAMP: usize = 0xc78;
+const STAMP_STILL_GONE: u32 = 3;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct WorldLife {
+    at: usize,
+    stamp: Option<u32>,
+    still: u32,
+}
+
+impl WorldLife {
+    const fn new(at: usize) -> Self {
+        Self { at, stamp: None, still: 0 }
+    }
+
+    /// A read of the stamp at a mapper update (`None`: unreadable). `false`: the prompt is gone.
+    fn observe(&mut self, stamp: Option<u32>) -> bool {
+        match (stamp, self.stamp) {
+            (None, _) => return false,
+            (Some(s), Some(last)) if s == last => self.still += 1,
+            (Some(s), _) => {
+                self.stamp = Some(s);
+                self.still = 0;
+            }
+        }
+        self.still < STAMP_STILL_GONE
+    }
+}
+
+/// The life of each `@shown` prompt built with only the base contexts on: the title's own signal
+/// of it on screen, chosen at the build, and its end. (13/12, 19:34:27: the stamp of LOCKON_NEG's
+/// world prompt stopped and the route went on for 60 s in the car through "an option of the action
+/// tested", which the title does for that action elsewhere; the world prompt object was reused and
+/// its `+0xc78` moved again with other bytes.) A prompt's life ends for good when its own signal
+/// stops: neither a reused object nor the action tested elsewhere brings it back; only a new build
+/// of the prompt does.
+#[derive(Default)]
+struct PromptLives {
+    /// Drawn in the world: its world prompt's stamp.
+    world: HashMap<u32, WorldLife>,
+    /// No world prompt, an interaction option of the action tested at the build: while it stays tested.
+    option: HashSet<u32>,
+    /// Gone: its signal stopped (until the prompt is built again).
+    ended: HashSet<u32>,
+}
+
+/// What is known of a `@shown` prompt built with only the base contexts on.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Life {
+    /// Its signal says it is on screen.
+    On,
+    /// Its signal stopped: gone.
+    Gone,
+    /// No signal of its own (the common window rules).
+    Unknown,
+}
+
+impl PromptLives {
+    /// The title built `action`'s prompt: in the world prompt `world` (0 = none), built with only
+    /// the base contexts on or not, its option tested now or not. What signal it lives by now.
+    fn built(&mut self, action: u32, world: usize, base_only: bool, option_now: bool) -> Option<&'static str> {
+        self.ended.remove(&action);
+        if !base_only {
+            // Built inside a minigame's or a menu's context (13/12, family F5: F of LOCKON_NEG built
+            // with the club table 6B0572B8 on held the table's GAME_MENU_EXTRA_OPTION until the table
+            // closed): only the world prompt's own stamp ends it early (it moves while the prompt is
+            // on screen, log 19:53:23-25: the R's stamp stopped 3 frames after its lock-on went off);
+            // the option tested is the base contexts' only. With no world prompt, the contexts' rule
+            // (`shown_while_built`) as before.
+            self.option.remove(&action);
+            if world < 0x1_0000 {
+                self.world.remove(&action);
+                return None;
+            }
+        }
+        if world >= 0x1_0000 {
+            self.option.remove(&action);
+            if self.world.get(&action).is_none_or(|w| w.at != world) {
+                self.world.insert(action, WorldLife::new(world));
+                return Some("the world prompt's frame stamp (+0xc78)");
+            }
+        } else if option_now && !self.world.contains_key(&action) && self.option.insert(action) {
+            return Some("the title's test of its interaction option every frame");
+        }
+        None
+    }
+
+    /// A mapper update: `stamp(at)` reads a world prompt's stamp, `option(action)` says whether the
+    /// title tested the action's option in the last frames. The prompts gone now, by which signal.
+    fn tick(&mut self, stamp: impl Fn(usize) -> Option<u32>, option: impl Fn(u32) -> bool) -> Vec<(u32, &'static str)> {
+        let mut gone = Vec::new();
+        self.world.retain(|&action, life| {
+            let alive = life.observe(stamp(life.at));
+            if !alive {
+                gone.push((action, "the world prompt's frame stamp stopped"));
+            }
+            alive
+        });
+        self.option.retain(|&action| {
+            let alive = option(action);
+            if !alive {
+                gone.push((action, "the title no longer tests its interaction option"));
+            }
+            alive
+        });
+        self.ended.extend(gone.iter().map(|&(a, _)| a));
+        gone
+    }
+
+    fn life(&self, action: u32) -> Life {
+        if self.ended.contains(&action) {
+            Life::Gone
+        } else if self.world.contains_key(&action) || self.option.contains(&action) {
+            Life::On
+        } else {
+            Life::Unknown
+        }
+    }
+}
+
+static PROMPT_LIVES: LazyLock<Mutex<PromptLives>> = LazyLock::new(|| Mutex::new(PromptLives::default()));
+static PROMPT_WORLD_LINES: AtomicU32 = AtomicU32::new(0);
+const PROMPT_WORLD_LINES_MAX: u32 = 40;
+
+/// The frames an interaction option the title tests every frame may go untested and still
+/// count as on screen (`crate::prompticons::option_tested_within`, rule R3's).
+const OPTION_FRAMES: u64 = 3;
+
+/// `crate::promptroute`: the title built a prompt of `action` (a watched one), with the world
+/// prompt `world` (`0x47e480`'s `rcx`, 0 = none) its builder works on now. For a `@shown` action
+/// built with only the base contexts on, the signal it lives by.
+pub(crate) fn note_prompt_world(action: u32, world: usize) {
+    if !PROMPT_SHOWN.lock().unwrap_or_else(|e| e.into_inner()).contains(&action) {
+        return;
+    }
+    let base_only = PROMPT_BUILT_IN.lock().unwrap_or_else(|e| e.into_inner()).get(&action).is_some_and(Vec::is_empty);
+    let option_now = world < 0x1_0000 && crate::prompticons::option_tested_within(action, OPTION_FRAMES);
+    let by = PROMPT_LIVES.lock().unwrap_or_else(|e| e.into_inner()).built(action, world, base_only, option_now);
+    if let Some(by) = by
+        && PROMPT_WORLD_LINES.fetch_add(1, Ordering::Relaxed) < PROMPT_WORLD_LINES_MAX
+    {
+        tracing::info!(
+            action = format_args!("{action:#010x}"),
+            world = format_args!("{world:#x}"),
+            by,
+            "keymap: route by prompt (@shown): it lasts while its own signal holds, and ends for good when it stops"
+        );
+    }
+}
+
+/// Every mapper update (`crate::nativekbm`'s tick): reads the prompts' signals.
+pub(crate) fn prompt_world_tick() {
+    let mut lives = PROMPT_LIVES.lock().unwrap_or_else(|e| e.into_inner());
+    if lives.world.is_empty() && lives.option.is_empty() {
+        return;
+    }
+    let stamp = |at: usize| {
+        let mut raw = [0u8; 4];
+        // SAFETY: a world prompt of the title's heap that its builder worked on,
+        // read through `crate::memcheck`'s guarded copy (a page gone fails the read).
+        unsafe { crate::memcheck::read_bytes(at + WORLD_STAMP, &mut raw) }.then(|| u32::from_le_bytes(raw))
+    };
+    for (action, why) in lives.tick(stamp, |a| crate::prompticons::option_tested_within(a, OPTION_FRAMES)) {
+        if PROMPT_WORLD_LINES.fetch_add(1, Ordering::Relaxed) < PROMPT_WORLD_LINES_MAX {
+            tracing::info!(
+                action = format_args!("{action:#010x}"),
+                why,
+                frame = larp_gpu::frame::current(),
+                "keymap: route by prompt (@shown): the prompt is gone; its key goes as itself again until the prompt is built again"
+            );
+        }
+    }
+}
+
+/// A `@shown` prompt: its own signal decides ([`Life`]); without one, [`shown_while_built`] (the
+/// common window, or the contexts it was built in). Gone by its own signal: gone wherever it was
+/// built (13/12, family F5); on by its signal with contexts of its build: while they stay on too.
+fn shown_by_life(life: Life, ago: u64, window: u64, built_in: &[u32], on: &[u32], on_for: &dyn Fn(u32) -> Option<u64>) -> bool {
+    match life {
+        Life::On if built_in.is_empty() => true,
+        Life::Gone => false,
+        _ => shown_while_built(ago, window, built_in, on, on_for),
+    }
+}
+
 /// [`prompt_shown_with`] / [`shown_while_built`] with `action`'s rule and the
 /// contexts' times (`crate::contextprobe::context_on_for`).
 fn prompt_shown(action: u32, ago: u64, on: &[u32]) -> bool {
     let on_for = &crate::contextprobe::context_on_for;
     if PROMPT_SHOWN.lock().unwrap_or_else(|e| e.into_inner()).contains(&action) {
         let built_in = PROMPT_BUILT_IN.lock().unwrap_or_else(|e| e.into_inner()).get(&action).cloned().unwrap_or_default();
-        return shown_while_built(ago, *PROMPT_WINDOW, &built_in, on, on_for);
+        let life = PROMPT_LIVES.lock().unwrap_or_else(|e| e.into_inner()).life(action);
+        return shown_by_life(life, ago, *PROMPT_WINDOW, &built_in, on, on_for);
     }
     let while_on = PROMPT_WHILE.lock().unwrap_or_else(|e| e.into_inner()).get(&action).cloned();
     prompt_shown_with(ago, prompt_window(action), while_on.as_deref(), on, on_for)
@@ -1785,6 +1999,7 @@ fn conflicts_of(bindings: &[Binding]) -> Vec<Conflict> {
                     || a.action_hash == b.action_hash
                     || apparent(a, b, physical).is_some()
                     || horn_and_interact(a, b, physical)
+                    || mirror_pairs_as_its_twin(list, a, b, physical)
                 {
                     continue;
                 }
@@ -1798,6 +2013,25 @@ fn conflicts_of(bindings: &[Binding]) -> Vec<Conflict> {
         }
     }
     out
+}
+
+/// A pad mirror (origin `mirror`: an action without a name given the key of the named action on its
+/// pad source) pairs with what its twin pairs with: the twin is a named binding on the same key and
+/// the same pad button (the pad presses both with one button), and the twin and the other binding
+/// are apparent on the key (the reference layout's pair, a stick's way...). 13/12, family F4: the
+/// hunter arcade's RT 0x17DA4117 on the left button, twin INPUT_CONTEXT_RT, against
+/// INPUT_CONTEXT_ACTION (both `r`).
+fn mirror_pairs_as_its_twin(on_key: &[&Binding], a: &Binding, b: &Binding, key: u32) -> bool {
+    let twin_of = |m: &Binding| {
+        on_key
+            .iter()
+            .copied()
+            .find(|t| t.origin != "mirror" && t.action_hash != m.action_hash && same_pad_button(m, t).is_some())
+    };
+    let check = |m: &Binding, other: &Binding| {
+        m.origin == "mirror" && twin_of(m).is_some_and(|t| t.action_hash != other.action_hash && apparent(t, other, key).is_some())
+    };
+    check(a, b) || check(b, a)
 }
 
 /// Real conflicts: keys on two bindings of different actions and pad
@@ -1964,6 +2198,18 @@ fn slot_params(b: &Binding, key: Option<u32>, mouse: bool) -> Vec<u32> {
                 .filter(|(_, r)| r.prompt.is_none() && r.state.is_none())
                 .map(|(a, _)| a),
         );
+    }
+    // A half of a stick with no prompt route of its own rides its stick's shared prompt alias on the
+    // same key ([`SHARED_STICK_ALIASES`]: the pad moves both halves).
+    if b.prompt_route.is_none()
+        && let (Some(k), Some(base)) = (key, stick_base(&b.pad))
+        && let Some(aliases) = SHARED_STICK_ALIASES.lock().unwrap_or_else(|e| e.into_inner()).get(&(k, base.to_owned()))
+    {
+        for &a in aliases {
+            if !out.contains(&a) {
+                out.push(a);
+            }
+        }
     }
     out
 }
@@ -2163,10 +2409,43 @@ fn bump() {
 }
 
 /// The key or button is bound, in a minigame's context that is on, to an action of a
-/// pad trigger (`PAD_L2` / `PAD_R2`): `crate::nativekbm` sends it as a value
-/// (`crate::triggerpressure`), the trigger's partial pressure.
+/// pad trigger (`PAD_L2` / `PAD_R2`) that the scripts read as a value ([`read_as_value`]):
+/// `crate::nativekbm` sends it as a value (`crate::triggerpressure`), the trigger's partial
+/// pressure.
 pub(crate) fn analog_trigger_on(param: u32, on: &[u32]) -> bool {
     analog_trigger_of(&table().bindings, param, on)
+}
+
+/// The actions of a pad trigger the key or button reaches in a minigame's context that is on
+/// ([`analog_trigger_on`]): what the title must read from it (`crate::triggerpressure::Rearm`).
+pub(crate) fn analog_trigger_actions(param: u32, on: &[u32]) -> Vec<u32> {
+    analog_trigger_actions_of(&table().bindings, param, on)
+}
+
+/// A pad trigger's action that the minigames' scripts read as a VALUE, the only ones the
+/// partial pressure of `crate::triggerpressure` is for: the script's pad mirror and the
+/// minigames' own actions (`INPUT_SCRIPT_*`, `INPUT_MINIGAME_*`). The game's own actions on a
+/// trigger (aim, attack, lock-on, context, zoom, draw) are read pressed / just pressed even in a
+/// minigame's context: as a ramp they stayed pressed up to 1/FALL s after the release, a second
+/// click before 0 was no new press, and the wheel went to the ramp while aiming (13/12, family F2
+/// of `RE\minigames\certificacao`; log 19:32:06 of the drill: pressed=true at 0.14 let go,
+/// just_pressed=false on the press again at 0.11).
+fn read_as_value(b: &Binding) -> bool {
+    b.action.starts_with("INPUT_SCRIPT_") || b.action.starts_with("INPUT_MINIGAME_")
+}
+
+fn analog_trigger_actions_of(bindings: &[Binding], param: u32, on: &[u32]) -> Vec<u32> {
+    let minigames: Vec<u32> = on.iter().copied().filter(|&c| crate::inputrules::is_minigame(c)).collect();
+    bindings
+        .iter()
+        .filter(|b| {
+            b.keys.contains(&Some(param))
+                && matches!(b.pad.split('/').next(), Some("PAD_L2" | "PAD_R2"))
+                && read_as_value(b)
+                && b.own_contexts.iter().any(|c| minigames.contains(c))
+        })
+        .map(|b| b.action_hash)
+        .collect()
 }
 
 fn analog_trigger_of(bindings: &[Binding], param: u32, on: &[u32]) -> bool {
@@ -2175,6 +2454,7 @@ fn analog_trigger_of(bindings: &[Binding], param: u32, on: &[u32]) -> bool {
         && bindings.iter().any(|b| {
             b.keys.contains(&Some(param))
                 && matches!(b.pad.split('/').next(), Some("PAD_L2" | "PAD_R2"))
+                && read_as_value(b)
                 && b.own_contexts.iter().any(|c| minigames.contains(c))
         })
 }
@@ -2217,6 +2497,81 @@ fn esc_cancel_actions_of(bindings: &[Binding]) -> Vec<u32> {
 #[allow(dead_code)]
 pub(crate) fn ids() -> HashSet<String> {
     table().bindings.iter().map(|b| b.id.clone()).collect()
+}
+
+/// What the offline minigame simulation (`crate::minigamesim`) reads of the table and its rules:
+/// the real functions of this module, not copies.
+#[cfg(test)]
+pub(crate) mod sim {
+    use super::*;
+
+    /// The default table, its routes registered (as at the table's load).
+    pub(crate) fn default_bindings() -> Vec<Binding> {
+        let (bindings, bad) = parse_default(DEFAULT_TSV);
+        assert!(bad.is_empty(), "{bad:?}");
+        register_routes(&bindings);
+        bindings
+    }
+
+    /// The parameter a press of `key` reaches the mapper as, with the contexts `on`, the prompts on
+    /// screen and the player's state (`crate::nativekbm`): Esc by rule R2 (`esc_back` = a "back"
+    /// holds), a mouse button sent as a trigger's value as itself, a routed key by its route.
+    pub(crate) fn press_param(bindings: &[Binding], key: u32, on: &[u32], prompts: &[(u32, u64)], bits: u32, esc_back: bool) -> u32 {
+        if key == KEY_ESCAPE {
+            return if esc_back { KEY_ESCAPE } else { KEY_ESC_GAME };
+        }
+        if (MOUSE_FIRST..MOUSE_BUTTONS_END).contains(&key) && analog_trigger_of(bindings, key, on) {
+            return key;
+        }
+        if has_routes(key) { route_param_with(key, on, prompts, bits) } else { key }
+    }
+
+    /// The binding's slot of `key` is on `param` in the mapper.
+    pub(crate) fn listens(b: &Binding, key: u32, param: u32) -> bool {
+        slot_params(b, Some(key), true).contains(&param)
+    }
+
+    /// The two bindings are the same pad button (the pad fires both).
+    pub(crate) fn same_button(a: &Binding, b: &Binding) -> bool {
+        same_pad_button(a, b).is_some()
+    }
+
+    /// Why two bindings on one key that are on together are not a conflict for the table
+    /// ([`apparent_together`]), `None`: a real one.
+    pub(crate) fn why_together(a: &Binding, b: &Binding, key: u32) -> Option<&'static str> {
+        apparent_together(a, b, key)
+    }
+
+    /// Both bindings have the key from the same reference PC layout (`from_of`, column 9).
+    pub(crate) fn same_layout(a: &Binding, b: &Binding, key: u32) -> bool {
+        let (fa, fb) = (from_of(a, key), from_of(b, key));
+        (matches!(fa, b'r' | b'b') && matches!(fb, b'r' | b'b')) || (matches!(fa, b'g' | b'b') && matches!(fb, b'g' | b'b'))
+    }
+
+    /// The actions Esc is a "back" of (rule R2's list).
+    pub(crate) fn esc_actions(bindings: &[Binding]) -> Vec<u32> {
+        esc_cancel_actions_of(bindings)
+    }
+
+    /// The button goes as a pad trigger's value with the contexts `on` (`crate::triggerpressure`).
+    pub(crate) fn analog_trigger(bindings: &[Binding], param: u32, on: &[u32]) -> bool {
+        analog_trigger_of(bindings, param, on)
+    }
+
+    /// The trigger actions a button reaches as a value with the contexts `on` (the re-arm's list).
+    pub(crate) fn analog_trigger_actions(bindings: &[Binding], param: u32, on: &[u32]) -> Vec<u32> {
+        analog_trigger_actions_of(bindings, param, on)
+    }
+
+    /// The sets of contexts measured on together (`keymap_contexts.tsv`).
+    pub(crate) fn measured_sets() -> &'static [Vec<u32>] {
+        super::measured_sets()
+    }
+
+    /// A mouse button (sent as a value in a minigame, never a key's 0/1 there).
+    pub(crate) fn mouse_button(key: u32) -> bool {
+        (MOUSE_FIRST..MOUSE_BUTTONS_END).contains(&key)
+    }
 }
 
 #[cfg(test)]
@@ -2350,6 +2705,171 @@ mod tests {
         assert!(shared.is_empty(), "script actions of one context on one mouse button: {shared:?}");
     }
 
+    /// "Try again (R)" in the safe drill (13/12): the prompt of `INTERACT_LOCKON_POS` built once
+    /// with only the base contexts on (`built_in=` empty) stays the route's while its world
+    /// prompt's frame stamp moves, whatever the time; [`STAMP_STILL_GONE`] reads without a move,
+    /// or the object unreadable, end it. Without a world prompt the old window holds.
+    #[test]
+    fn a_prompt_built_on_foot_lasts_while_its_world_stamp_moves() {
+        let mut life = WorldLife::new(0x1390_b09b0);
+        assert!(life.observe(Some(0x23db3)));
+        for s in 0x23db4..0x24000u32 {
+            assert!(life.observe(Some(s)), "{s:#x}");
+        }
+        assert!(life.observe(Some(0x23fff)), "one still read is a skipped frame");
+        assert!(life.observe(Some(0x23fff)));
+        assert!(!life.observe(Some(0x23fff)), "still for {STAMP_STILL_GONE} reads: gone");
+        let mut freed = WorldLife::new(0x1390_b09b0);
+        assert!(freed.observe(Some(1)));
+        assert!(!freed.observe(None), "unreadable: gone");
+        let on_for = |_: u32| None;
+        let w = PROMPT_WINDOW_US;
+        // 1.45 s after the build (the R of the log): shown while the signal holds, not after.
+        assert!(shown_by_life(Life::On, 1_450_000, w, &[], &[ON_FOOT], &on_for));
+        assert!(!shown_by_life(Life::Gone, 0, w, &[], &[ON_FOOT], &on_for), "gone: not even in the window");
+        assert!(!shown_by_life(Life::Unknown, 1_450_000, w, &[], &[ON_FOOT], &on_for), "no signal: the window");
+        assert!(shown_by_life(Life::Unknown, w, w, &[], &[ON_FOOT], &on_for));
+        assert!(!shown_by_life(Life::On, 1_450_000, w, &[0xbf02_50a2], &[ON_FOOT], &on_for), "built in other contexts: theirs");
+    }
+
+    /// 13/12, 19:34:24-19:35:32: LOCKON_NEG's prompt in the world (F), its stamp stopped at 27.75,
+    /// the object was reused (its `+0xc78` moved again with other bytes) and the title tests that
+    /// action elsewhere (in the car): the route must not come back; F in the car is the car's
+    /// again (no route by prompt: the key as itself). A new build lives again.
+    #[test]
+    fn a_gone_prompt_does_not_come_back_by_a_reused_object_or_another_test() {
+        const NEG: u32 = 0x26a1_8f47;
+        const WORLD: usize = 0x1_3153_2740;
+        let mut lives = PromptLives::default();
+        assert!(lives.built(NEG, WORLD, true, false).is_some());
+        let stamp = std::cell::Cell::new(0x36f0u32);
+        for _ in 0..14 {
+            stamp.set(stamp.get() + 1);
+            assert!(lives.tick(|_| Some(stamp.get()), |_| true).is_empty());
+            assert_eq!(lives.life(NEG), Life::On);
+        }
+        // Stopped: 3 reads without a move.
+        let mut gone = Vec::new();
+        for _ in 0..3 {
+            gone.extend(lives.tick(|_| Some(stamp.get()), |_| true));
+        }
+        assert_eq!(gone.len(), 1);
+        assert_eq!(lives.life(NEG), Life::Gone);
+        // The object reused, its stamp moving again; the action's option tested elsewhere: still gone.
+        for s in [0xa6db_6df9u32, 0x27b3_1500, 0x24cd_c3c0, 0x8080_805d] {
+            assert!(lives.tick(|_| Some(s), |_| true).is_empty());
+            assert_eq!(lives.life(NEG), Life::Gone);
+        }
+        let on_for = |_: u32| None;
+        assert!(!shown_by_life(lives.life(NEG), 51_562_000, PROMPT_WINDOW_US, &[], &[IN_VEHICLE], &on_for), "F in the car: not the prompt's");
+        // A new build of the prompt lives again.
+        assert!(lives.built(NEG, WORLD, true, false).is_some());
+        assert_eq!(lives.life(NEG), Life::On);
+        // Without a world prompt: by its option tested at the build, gone at the first frame untested,
+        // and that action tested again later (in the car) does not bring it back.
+        const POS: u32 = 0xf63a_17f9;
+        assert!(lives.built(POS, 0, true, true).is_some());
+        assert!(!lives.tick(|_| None, |a| a == POS).iter().any(|(a, _)| *a == POS));
+        assert_eq!(lives.life(POS), Life::On);
+        assert_eq!(lives.tick(|_| None, |_| false).iter().filter(|(a, _)| *a == POS).count(), 1);
+        lives.tick(|_| None, |_| true);
+        assert_eq!(lives.life(POS), Life::Gone);
+        // Without a world prompt and no option tested at the build: no signal, the window.
+        const OTHER: u32 = 0x1234_5678;
+        assert!(lives.built(OTHER, 0, true, false).is_none());
+        assert_eq!(lives.life(OTHER), Life::Unknown);
+    }
+
+    /// 13/12, family F5: a `@shown` prompt built inside a minigame (F of LOCKON_NEG with the club
+    /// table 6B0572B8 on) ends with its world prompt's stamp too, not only when the table closes;
+    /// with no world prompt there, the contexts' rule as before.
+    #[test]
+    fn a_shown_prompt_built_in_a_minigame_ends_with_its_world_stamp() {
+        const NEG: u32 = 0x26a1_8f47;
+        const CLUB: u32 = 0x6b05_72b8;
+        const WORLD: usize = 0x1_3153_2740;
+        let on = [ON_FOOT, CLUB];
+        let held = |_: u32| Some(u64::MAX);
+        let mut lives = PromptLives::default();
+        assert!(lives.built(NEG, WORLD, false, true).is_some(), "the stamp counts inside a minigame");
+        let s = std::cell::Cell::new(0x100u32);
+        for _ in 0..10 {
+            s.set(s.get() + 1);
+            assert!(lives.tick(|_| Some(s.get()), |_| false).is_empty());
+        }
+        assert!(shown_by_life(lives.life(NEG), 30_000_000, PROMPT_WINDOW_US, &[CLUB], &on, &held), "on while the stamp moves");
+        for _ in 0..STAMP_STILL_GONE {
+            lives.tick(|_| Some(s.get()), |_| false);
+        }
+        assert_eq!(lives.life(NEG), Life::Gone);
+        assert!(!shown_by_life(Life::Gone, 0, PROMPT_WINDOW_US, &[CLUB], &on, &held), "gone: F is the table's again");
+        // No world prompt inside a minigame: no signal (the option is not used there), the contexts' rule.
+        let mut l2 = PromptLives::default();
+        assert!(l2.built(NEG, 0, false, true).is_none());
+        assert_eq!(l2.life(NEG), Life::Unknown);
+        assert!(shown_by_life(Life::Unknown, 30_000_000, PROMPT_WINDOW_US, &[CLUB], &on, &held));
+        assert!(!shown_by_life(Life::On, 0, PROMPT_WINDOW_US, &[CLUB], &[ON_FOOT], &held), "its context off: off");
+    }
+
+    /// The drill (13/12, 19:24:47: "the left button keeps resetting itself"; the player: "both
+    /// buttons should feel the same"): in its context `6603AD5F`, held, let go, held with the
+    /// wheel, the left button (RT) and the right one (LT) give the SAME values, and no re-arm while
+    /// the actions on rise. The title as measured: the script's trigger (`INPUT_SCRIPT_*`) follows
+    /// the value; another action on there with the button (`INPUT_ATTACK` on the left one) reads 0;
+    /// an action whose contexts are all off (`INPUT_MINIGAME_RIGHT_ACTION`) is off.
+    #[test]
+    fn both_buttons_give_the_same_curve_in_the_drill() {
+        use crate::triggerpressure::{config_of, title_reads, Ramp, Rearm};
+        const MOUSE_LEFT: u32 = 0x1000;
+        const MOUSE_RIGHT: u32 = 0x1001;
+        const DRILL: u32 = 0x6603_ad5f;
+        let (bindings, bad) = parse_default(DEFAULT_TSV);
+        assert!(bad.is_empty(), "{bad:?}");
+        let on = [ON_FOOT, DRILL];
+        let attack = joaat("INPUT_ATTACK");
+        let left = analog_trigger_actions_of(&bindings, MOUSE_LEFT, &on);
+        // 13/12 family F2: the game's INPUT_ATTACK on the left button is a key there, out of the
+        // ramp and of the re-arm's list (it read 0 there anyway, commit 5413436).
+        assert!(left.contains(&joaat("INPUT_SCRIPT_RT")) && !left.contains(&attack), "{left:x?}");
+        assert!(analog_trigger_actions_of(&bindings, MOUSE_RIGHT, &on).contains(&joaat("INPUT_SCRIPT_LT")));
+        let script = |h: u32| bindings.iter().any(|b| b.action_hash == h && b.action.starts_with("INPUT_SCRIPT_"));
+        let on_there = |h: u32| bindings.iter().any(|b| b.action_hash == h && b.own_contexts.iter().any(|c| on.contains(c)));
+        // Held 90 updates, let go 30, held 30 with 2 notches down at the 10th, let go 60.
+        let pattern: Vec<(bool, i32)> = (0..210)
+            .map(|t| match t {
+                0..90 => (true, 0),
+                90..120 => (false, 0),
+                130 => (true, -2),
+                120..150 => (true, 0),
+                _ => (false, 0),
+            })
+            .collect();
+        let cfg = config_of(None, None, None);
+        let curve = |button: u32| {
+            let actions = analog_trigger_actions_of(&bindings, button, &on);
+            let (mut ramp, mut rearm) = (Ramp::default(), Rearm::new());
+            let mut last = 0.0;
+            let mut out = Vec::new();
+            for &(held, notches) in &pattern {
+                // The title read last update's value (the event goes in at this update).
+                let states: Vec<_> = actions
+                    .iter()
+                    .map(|&h| Some((on_there(h), if script(h) { last } else { 0.0 })))
+                    .collect();
+                let v = ramp.step(held, 1.0 / 60.0, notches, &cfg);
+                assert!(!(held && rearm.observe(v, title_reads(&states))), "{button:#x}: a re-arm while the script's trigger rises");
+                last = v;
+                out.push(v);
+            }
+            out
+        };
+        let (l, r) = (curve(MOUSE_LEFT), curve(MOUSE_RIGHT));
+        assert_eq!(l, r, "the same curve on both buttons");
+        assert_eq!(l[89], 1.0, "held: up to the full press");
+        assert!(l[119] > 0.6 && l[119] < 0.75, "let go: down slowly: {}", l[119]);
+        assert!((l[131] - l[130]).abs() < 1e-6 && l[140] == l[130], "the wheel holds the value: {} {}", l[130], l[140]);
+    }
+
     /// The safe drill's triggers (13/12): in its context `6603AD5F` (group `Minigame`) the right
     /// button is LT (`PAD_L2`) and the left one RT (`PAD_R2`): both are sent as values there
     /// (`crate::triggerpressure`); on foot, locked on a person or for a key that is not a
@@ -2368,6 +2888,110 @@ mod tests {
         assert!(!analog_trigger_of(&bindings, KEY_E, &[ON_FOOT, DRILL]), "Y is a button");
         assert!(!analog_trigger_of(&bindings, MOUSE_RIGHT, &[ON_FOOT]), "on foot: the aim stays a key");
         assert!(!analog_trigger_of(&bindings, MOUSE_RIGHT, &[ON_FOOT, joaat("InteractionLockOn")]));
+    }
+
+    /// A half of a stick rides its stick's shared prompt route (13/12, family F5): under the reel's
+    /// `CTX_REEL` prompt S goes to the reel's two halves (`RIGHT_AXIS_Y:DOWN` and `RIGHT_AXIS_DOWN_ONLY`,
+    /// both `PAD_RY`), not to walking nor to the rod (`PAD_LY`); without the prompt S is every row's.
+    #[test]
+    fn a_half_of_a_stick_rides_its_sticks_reel_prompt() {
+        const KEY_S: u32 = 0x53;
+        const FISHING: u32 = 0xe12b_dd1b;
+        let (bindings, bad) = parse_default(DEFAULT_TSV);
+        assert!(bad.is_empty(), "{bad:?}");
+        register_routes(&bindings);
+        let row = |id: &str| bindings.iter().find(|b| b.id == id).unwrap_or_else(|| panic!("{id}"));
+        let on = [ON_FOOT, FISHING];
+        let y_down = row("INPUT_MINIGAME_FISHING_RIGHT_AXIS_Y:DOWN");
+        let only = row("INPUT_MINIGAME_FISHING_RIGHT_AXIS_DOWN_ONLY");
+        let walk = row("INPUT_MOVE_UD:DOWN");
+        let rod = row("INPUT_MINIGAME_FISHING_LEFT_AXIS_Y:DOWN");
+        assert_eq!(only.keys[0], Some(KEY_S));
+        let listens = |b: &Binding, p: u32| slot_params(b, Some(KEY_S), true).contains(&p);
+        // No prompt: every row of S hears it.
+        let p = route_param_with(KEY_S, &on, &[], 0);
+        for b in [y_down, only, walk, rod] {
+            assert!(listens(b, p), "{}", b.id);
+        }
+        // The reel's CTX_REEL prompt on screen: the reel stick only, both of its halves.
+        let p = route_param_with(KEY_S, &on, &[(y_down.action_hash, 0)], 0);
+        assert!(is_alias(p), "the prompt's alias: {p:#x}");
+        assert!(listens(y_down, p) && listens(only, p));
+        assert!(!listens(walk, p) && !listens(rod, p), "walking and the rod stay off");
+    }
+
+    /// A pad mirror pairs as its named twin (13/12, family F4): the hunter's RT 0x17DA4117 on the left
+    /// button is the pad's R2, as INPUT_CONTEXT_RT, so it is with INPUT_CONTEXT_ACTION what the twin is
+    /// (the reference layout's pair); a mirror whose twin is not on the key stays a conflict.
+    #[test]
+    fn a_mirror_row_inherits_its_pad_twins_pairings() {
+        const MOUSE_LEFT: u32 = 0x1000;
+        let (bindings, bad) = parse_default(DEFAULT_TSV);
+        assert!(bad.is_empty(), "{bad:?}");
+        let find = |id: &str| bindings.iter().find(|b| b.id == id).unwrap_or_else(|| panic!("{id}"));
+        let rt = find("0x17DA4117");
+        assert_eq!(rt.keys, [Some(MOUSE_LEFT), None]);
+        assert_eq!(rt.origin, "mirror");
+        let action = find("INPUT_CONTEXT_ACTION");
+        assert!(apparent(rt, action, MOUSE_LEFT).is_none(), "alone it is a real pair");
+        let on_key: Vec<&Binding> = bindings.iter().filter(|b| b.keys.contains(&Some(MOUSE_LEFT))).collect();
+        assert!(mirror_pairs_as_its_twin(&on_key, rt, action, MOUSE_LEFT));
+        // Without a twin on the key (no named binding of the same pad button: INPUT_CONTEXT_RT, the
+        // attack), no inheritance.
+        let without: Vec<&Binding> = on_key.iter().copied().filter(|b| b.id == rt.id || same_pad_button(rt, b).is_none()).collect();
+        assert!(!mirror_pairs_as_its_twin(&without, rt, action, MOUSE_LEFT));
+        assert!(conflicts_of(&bindings).iter().all(|c| c.first != "0x17DA4117" && c.second != "0x17DA4117"));
+    }
+
+    /// 13/12 family F2 (`RE\minigames\certificacao`): the game's own actions on a trigger (aim,
+    /// attack, lock-on) stay a key's 0/1 inside minigame contexts; only what the scripts read as a
+    /// value (`INPUT_SCRIPT_*`, `INPUT_MINIGAME_*`) is a ramp.
+    #[test]
+    fn the_game_actions_on_a_trigger_stay_keys_in_a_minigame() {
+        const MOUSE_LEFT: u32 = 0x1000;
+        const MOUSE_RIGHT: u32 = 0x1001;
+        let (b, bad) = parse_default(DEFAULT_TSV);
+        assert!(bad.is_empty(), "{bad:?}");
+        for ctx in [
+            0x4835_32c3u32, 0x5197_811d, 0x674c_40dd, 0x85cc_2f50, 0x9fd6_c80b, 0x9311_5be1, 0xbf89_d293, 0xab2b_3010, 0xc90e_fcc4,
+            0x2d8a_f884, 0x3761_c5e5, 0x7e37_76ab, 0xb452_c1da, 0x58d7_da3c, 0xe2a0_c887, 0xdc45_d1f4,
+        ] {
+            assert!(!analog_trigger_of(&b, MOUSE_RIGHT, &[ON_FOOT, ctx]), "{ctx:08X}: the right button (AIM) is a key");
+        }
+        for ctx in [0xab2b_3010u32, 0xc90e_fcc4, 0x2d8a_f884, 0x3761_c5e5, 0x7e37_76ab, 0xdc45_d1f4] {
+            assert!(!analog_trigger_of(&b, MOUSE_LEFT, &[ON_FOOT, ctx]), "{ctx:08X}: the left button (ATTACK) is a key");
+        }
+    }
+
+    /// The script's triggers keep the partial pressure, and the re-arm reads only them (13/12
+    /// family F2: the drill's INPUT_ATTACK leaves the list).
+    #[test]
+    fn the_script_triggers_stay_progressive() {
+        const MOUSE_LEFT: u32 = 0x1000;
+        const MOUSE_RIGHT: u32 = 0x1001;
+        let (b, bad) = parse_default(DEFAULT_TSV);
+        assert!(bad.is_empty(), "{bad:?}");
+        for ctx in [0x6603_ad5fu32, 0x8f9c_561c, 0x27d8_df74, 0x956d_3cae] {
+            assert!(analog_trigger_of(&b, MOUSE_LEFT, &[ON_FOOT, ctx]), "{ctx:08X} left");
+            assert!(analog_trigger_of(&b, MOUSE_RIGHT, &[ON_FOOT, ctx]), "{ctx:08X} right");
+        }
+        assert_eq!(
+            analog_trigger_actions_of(&b, MOUSE_LEFT, &[ON_FOOT, 0x6603_ad5f]),
+            vec![joaat("INPUT_SCRIPT_RT")],
+            "the drill's left button: INPUT_ATTACK is not re-armed with it"
+        );
+    }
+
+    /// [H] until the run B2 of family F2: the pool's unnamed cue trigger (0x4AE7569E) is held for
+    /// a time (`000476:func_125168 @1253CB`), not read as a value: a key.
+    #[test]
+    fn the_pool_cue_is_a_key() {
+        const MOUSE_LEFT: u32 = 0x1000;
+        let (b, bad) = parse_default(DEFAULT_TSV);
+        assert!(bad.is_empty(), "{bad:?}");
+        for ctx in [0x58d7_da3cu32, 0xb452_c1da, 0x52c2_5ae5] {
+            assert!(!analog_trigger_of(&b, MOUSE_LEFT, &[ON_FOOT, ctx]), "{ctx:08X}");
+        }
     }
 
     /// The special ability (eagle vision, 13/12, the player's choice): Caps and the mouse's

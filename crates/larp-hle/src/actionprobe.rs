@@ -150,6 +150,11 @@ const LINES_PER_ACTION_SECOND: u32 = 12;
 const WATCHED_PADS: &[&str] = &["PAD_RUP", "PAD_SELECT", "PAD_L1", "PAD_R2", "PAD_L2"];
 
 static ON: LazyLock<bool> = LazyLock::new(|| larp_core::switch::on("LARP_ACTION_PROBE"));
+/// A value's change smaller than this (both non-zero) is not a line (`LARP_ACTION_PROBE_STEP`,
+/// default 0.2; 13/12: the safe drill's triggers moved 0.867 -> 1.0 without a line).
+static VALUE_STEP: LazyLock<f32> = LazyLock::new(|| {
+    std::env::var("LARP_ACTION_PROBE_STEP").ok().and_then(|v| v.trim().parse::<f32>().ok()).filter(|s| *s > 0.0).unwrap_or(0.2)
+});
 /// `LARP_ACTION_PROBE_ONLY=1`: only the names of `LARP_ACTION_PROBE_ACTIONS`.
 static ONLY: LazyLock<bool> = LazyLock::new(|| larp_core::switch::on("LARP_ACTION_PROBE_ONLY"));
 static BASE: AtomicUsize = AtomicUsize::new(0);
@@ -309,7 +314,8 @@ pub(crate) struct ActionNow {
 
 impl ActionNow {
     fn same(&self, b: &Self) -> bool {
-        let near = |x: f32, y: f32| (x - y).abs() < 0.02 || (x == 0.0) == (y == 0.0) && (x - y).abs() < 0.2;
+        let step = *VALUE_STEP;
+        let near = |x: f32, y: f32| (x - y).abs() < 0.02_f32.min(step) || (x == 0.0) == (y == 0.0) && (x - y).abs() < step;
         self.flags & 3 == b.flags & 3
             && near(self.value, b.value)
             && near(self.other, b.other)

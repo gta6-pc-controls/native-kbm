@@ -247,6 +247,23 @@ pub(crate) fn is_minigame(hash: u32) -> bool {
     context(hash).is_some_and(|c| c.group == GROUP_MINIGAME)
 }
 
+/// A context that plays as a minigame for Esc's "back" by the script's B: of the `Minigame`
+/// group, or outside it with an own `INPUT_MINIGAME_*` action (the touch swipes of the
+/// interactions left out) and not a child of the game's own contexts. 13/12, the minigame
+/// simulation (`crate::minigamesim`): the cuban vault robbery's `050079F5` (group `1CE04F7F`)
+/// owns `INPUT_MINIGAME_MOVE_LR`, its B is the script's, and Esc opened the pause there.
+pub(crate) fn plays_as_minigame(ctx: u32) -> bool {
+    let Some(c) = context(ctx) else { return false };
+    if c.group == GROUP_MINIGAME {
+        return true;
+    }
+    let own_minigame = c.actions.iter().any(|&a| {
+        crate::actionnames::action_by_hash(a).is_some_and(|n| n.starts_with("INPUT_MINIGAME_") && !n.contains("TOUCH_SWIPE"))
+    });
+    let under_main = TREE.iter().any(|(&p, n)| is_main(p) && n.children.contains(&ctx));
+    own_minigame && !is_main(ctx) && !under_main
+}
+
 /// A context's Esc "back": in its own `Actions` (`through_children` false)
 /// or through its child contexts (true). `None` for the game's own contexts.
 ///
@@ -260,7 +277,7 @@ fn context_back(ctx: u32, through_children: bool, is_esc_cancel: &impl Fn(u32) -
         return None;
     }
     let node = TREE.get(&ctx)?;
-    let minigame = context(ctx).is_some_and(|c| c.group == GROUP_MINIGAME);
+    let minigame = plays_as_minigame(ctx);
     let back = |a: u32| is_esc_cancel(a) && (minigame || !crate::keymap::script_pad_action(a));
     if !through_children {
         return node.own.iter().copied().find(|&a| back(a));
@@ -295,6 +312,13 @@ fn context_back(ctx: u32, through_children: bool, is_esc_cancel: &impl Fn(u32) -
 ///   notification banner `0x376B7FD9` (a HUD overlay, measured 09/12) and
 ///   the multi-input interactions let the pad's B through to what is
 ///   below, they do not take it.
+/// A context's effective actions as [`esc_route`] works them out (own and children's, less
+/// the disallowed ones): the minigame simulation (`crate::minigamesim`) reads the real tree.
+#[cfg(test)]
+pub(crate) fn effective_actions(ctx: u32) -> &'static [u32] {
+    EFFECTIVE.get(&ctx).map_or(&[], Vec::as_slice)
+}
+
 pub fn esc_route(active: &[u32], is_esc_cancel: impl Fn(u32) -> bool) -> Option<EscCancel> {
     [false, true].into_iter().find_map(|through_children| {
         active.iter().find_map(|&ctx| {
@@ -531,13 +555,27 @@ pub(crate) mod tests {
         // (taken from the tree, not named by hand) leaves Esc to its other rules.
         let others: Vec<u32> = TREE
             .iter()
-            .filter(|(c, n)| n.own.contains(&b) && !context(**c).is_some_and(|x| x.group == GROUP_MINIGAME))
+            .filter(|(c, n)| n.own.contains(&b) && !plays_as_minigame(**c))
             .map(|(c, _)| *c)
             .collect();
         assert!(!others.is_empty(), "some context outside the minigames lists the B");
         for other in others {
             assert_ne!(route(&[ON_FOOT, other]).map(|e| e.action), Some(b), "{other:#x}: not the minigame's B");
         }
+    }
+
+    /// 13/12, the minigame simulation: the cuban vault robbery's `050079F5` is outside the
+    /// `Minigame` group but owns `INPUT_MINIGAME_MOVE_LR`; its B (the script's) is Esc's back. A
+    /// child of `OnFoot` with minigame actions (`4AEF07BB`) and `NoPlayerControl` are not minigames.
+    #[test]
+    fn a_context_with_minigame_actions_outside_the_group_quits_by_its_b() {
+        let vault = 0x0500_79f5;
+        let b = joaat("INPUT_SCRIPT_RRIGHT");
+        assert!(plays_as_minigame(vault));
+        assert_eq!(route(&[ON_FOOT, vault]).map(|e| e.action), Some(b));
+        assert!(!plays_as_minigame(0x4aef_07bb), "a child of OnFoot");
+        assert!(!plays_as_minigame(joaat("NoPlayerControl")));
+        assert!(!plays_as_minigame(ON_FOOT));
     }
 
     /// Measured (the desk at home, 07/12): the interaction's context
@@ -745,29 +783,32 @@ pub(crate) mod tests {
         let lines = MOUSE_AXES_TSV.lines().filter(|l| !l.starts_with('#') && !l.trim().is_empty()).count();
         assert_eq!(rows.len(), lines);
         assert_eq!(rows.iter().filter(|r| r.mode == AxisMode::Flight).count(), 4);
-        assert_eq!(rows.iter().filter(|r| r.mode == AxisMode::Delta).count(), 4);
-        assert_eq!(mouse_axis_position_contexts(), &[0xd8f9_e406, 0xf4fd_c93b, 0xc8a2_cac4]);
+        assert_eq!(rows.iter().filter(|r| r.mode == AxisMode::Delta).count(), 5);
+        assert_eq!(mouse_axis_position_contexts(), &[0xd8f9_e406, 0xf4fd_c93b, 0xc8a2_cac4, 0xa21d_5243]);
         assert!(is_mouse_axis_context(0x243f_5354));
         // The aircraft's context is not a stick minigame's.
         assert!(!is_mouse_axis_context(0x5b9a_e1ea));
     }
 
-    /// The arcade minigame `C8A2CAC4` (ArcadeGameSurvivor): its look stick
-    /// is a centred stick sent only with the left button held, and only
-    /// there; the Slim Jim's and the lockpick's keep the plain position
-    /// (their camera is off: the look actions are not theirs).
+    /// The arcade minigames `C8A2CAC4` (ArcadeGameSurvivor) and `A21D5243`
+    /// (the twin-shooter of 000481, 13/12 family F4): their look stick is a
+    /// centred stick sent only with the left button held, and only there; the
+    /// Slim Jim's and the lockpick's keep the plain position (their camera is
+    /// off: the look actions are not theirs).
     #[test]
     fn the_arcade_aim_is_a_click_position_on_the_look_stick() {
         const ARCADE: u32 = 0xc8a2_cac4;
-        assert_eq!(mouse_axis_click_contexts(), &[ARCADE]);
+        const TWIN: u32 = 0xa21d_5243;
+        assert_eq!(mouse_axis_click_contexts(), &[ARCADE, TWIN]);
         for action in ["INPUT_LOOK_LR", "INPUT_LOOK_UD"] {
             let row = mouse_axis_rows().iter().find(|r| r.action == action).expect(action);
-            assert_eq!(row.contexts, vec![ARCADE]);
-            assert_eq!(row.mode, AxisMode::ClickPosition(vec![ARCADE]));
+            assert_eq!(row.contexts, vec![ARCADE, TWIN]);
+            assert_eq!(row.mode, AxisMode::ClickPosition(vec![ARCADE, TWIN]));
         }
-        assert!(look_is_position(ARCADE));
-        // Outside it the look stays the camera's motion.
-        for other in [0, 0xf4fd_c93b, 0xd8f9_e406, 0xf5a6_38b9, 0x9e5e_209e] {
+        assert!(look_is_position(ARCADE) && look_is_position(TWIN));
+        // Outside them the look stays the camera's motion; the twin-shooter's variant without the
+        // look (0xB8A70C2E) too.
+        for other in [0, 0xf4fd_c93b, 0xd8f9_e406, 0xf5a6_38b9, 0x9e5e_209e, 0xb8a7_0c2e] {
             assert!(!look_is_position(other), "{other:08X}");
         }
         assert!(is_mouse_axis_context(ARCADE));

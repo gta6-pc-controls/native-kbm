@@ -300,9 +300,17 @@ static MENU_CURSOR_DATA: LazyLock<bool> =
 /// title reads the cursor there, or (rule R3) a menu by the data with
 /// `LARP_MENU_CURSOR_DATA=1`, else one of [`LIST_MENUS_FIXED`].
 pub(crate) fn is_menu_context(hash: u32) -> bool {
-    !is_minigame(hash)
+    is_menu_context_with(hash, *MENU_CURSOR_DATA)
+}
+
+/// [`is_menu_context`] with the switch `LARP_MENU_CURSOR_DATA` given (`by_data`). A minigame's
+/// context, of the group or one that plays as one (its own `INPUT_MINIGAME_*`, not under the game's
+/// own contexts: `crate::inputrules::plays_as_minigame`), is never a menu's pointer (13/12, family
+/// F5: DB310406's list actions made it a menu by the data, the safe's lesson (b)).
+fn is_menu_context_with(hash: u32, by_data: bool) -> bool {
+    !crate::inputrules::plays_as_minigame(hash)
         && (CURSOR_CONTEXTS.contains(&hash)
-            || if *MENU_CURSOR_DATA {
+            || if by_data {
                 crate::inputrules::menu_cursor_data(hash).is_some()
             } else {
                 LIST_MENUS_FIXED.contains(&hash)
@@ -315,6 +323,7 @@ pub(crate) fn is_menu_context(hash: u32) -> bool {
 /// `INPUT_MINIGAME_MOVE_*`, the script sticks, LT/RT on the mouse's buttons
 /// and `INPUT_CURSOR_*`). Let go there, the mouse showed the arrow and moved
 /// a cursor instead of the drill (13/12, VODKA 0.7.0).
+#[cfg(test)]
 fn is_minigame(hash: u32) -> bool {
     crate::inputrules::context(hash).is_some_and(|c| c.group == joaat("Minigame"))
 }
@@ -549,6 +558,13 @@ pub(crate) fn contexts_now(within_us: u64) -> Vec<u32> {
 
 /// Rule (a): a script menu context ([`is_menu_context`]); rule (b): the
 /// `ActionContext` of a UI menu input context (`crate::inputrules::ui_menu_context`).
+/// [`menu_top_kind`] says the mouse is let go on this context's top (a menu's pointer): the
+/// minigame simulation (`crate::minigamesim`) asks the real rule.
+#[cfg(test)]
+pub(crate) fn lets_the_mouse_go(hash: u32) -> bool {
+    menu_top_kind(hash) != 0
+}
+
 fn menu_top_kind(hash: u32) -> u64 {
     if is_menu_context(hash) {
         TOP_SCRIPT_MENU
@@ -1587,6 +1603,22 @@ mod tests {
             assert!(is_menu_context(h), "{h:#010x}");
         }
         assert!(!is_minigame(joaat("FrontendMenu")));
+    }
+
+    /// A context that plays as a minigame is never a menu, with the data's rule too (13/12, family
+    /// F5: DB310406, group 1CE04F7F, its own INPUT_MINIGAME_QUIT and the list actions); the fixed
+    /// list menus stay menus both ways.
+    #[test]
+    fn a_context_that_plays_as_a_minigame_is_never_a_menu() {
+        assert!(crate::inputrules::menu_cursor_data(0xdb31_0406).is_some(), "a list menu by the data");
+        assert!(crate::inputrules::plays_as_minigame(0xdb31_0406));
+        assert!(!is_menu_context_with(0xdb31_0406, true) && !is_menu_context_with(0xdb31_0406, false));
+        for h in LIST_MENUS_FIXED {
+            assert!(is_menu_context_with(h, false) && is_menu_context_with(h, true), "{h:#010x}");
+        }
+        for h in CURSOR_CONTEXTS.iter().copied().filter(|&h| h != 0x6603_ad5f) {
+            assert!(is_menu_context_with(h, true) && is_menu_context_with(h, false), "{h:#010x}");
+        }
     }
 
     /// The fixed list menus are menus by the data too (rule R3).
