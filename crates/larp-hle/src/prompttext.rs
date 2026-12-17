@@ -42,7 +42,7 @@
 //! by the second's budget is tried again at its next layout).
 
 use std::cell::{Cell, RefCell};
-use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{LazyLock, Mutex};
 use std::time::Instant;
 
@@ -136,6 +136,9 @@ static BASE: AtomicUsize = AtomicUsize::new(0);
 static IMAGE_SIZE: AtomicUsize = AtomicUsize::new(0);
 static ORIGINAL_CONVERTER: AtomicUsize = AtomicUsize::new(0);
 static ORIGINAL_TOKEN_ICONS: AtomicUsize = AtomicUsize::new(0);
+/// This module's detour of `0x1d87150` is in place (then `crate::keymapscreen`
+/// leaves that function to it and notes the resolved lists through its hook).
+static TOKEN_ICONS_HOOKED: AtomicBool = AtomicBool::new(false);
 static LINES: AtomicU64 = AtomicU64::new(0);
 static CALLS: AtomicU64 = AtomicU64::new(0);
 static WITH_TOKENS: AtomicU64 = AtomicU64::new(0);
@@ -526,6 +529,8 @@ unsafe extern "C" fn token_icons_hook(
     let r = unsafe {
         std::mem::transmute::<usize, NineFn>(original)(this, name, len, list, a5, a6, a7, a8, a9)
     };
+    // SAFETY: `list` is this call's list (title stack), alive for the call.
+    unsafe { crate::keymapscreen::note_resolved_list(list) };
     if noting {
         let began = Instant::now();
         let mut bytes = [0u8; MOST_NAME];
@@ -797,6 +802,12 @@ fn bytes_match(base: usize, size: usize, rva: usize, expected: &[u8]) -> bool {
 /// Places the two detours when `LARP_PROMPT_TEXT_LOG` is `1`/`all` and the
 /// code is build 1.0.2.1's (every site's bytes, and the icons' vtable slot 0).
 ///
+/// This module detoured `0x1d87150` (its hook notes the resolved icon
+/// lists through `crate::keymapscreen::note_resolved_list` too).
+pub(crate) fn token_icons_hooked() -> bool {
+    TOKEN_ICONS_HOOKED.load(Ordering::Acquire)
+}
+
 /// # Safety
 /// `base` is the mapped title image and no title thread runs yet.
 pub unsafe fn install(base: usize) {
@@ -869,6 +880,9 @@ pub unsafe fn install(base: usize) {
         if let Err(e) = unsafe { larp_loader::detour(base + rva, prologue, &[], hook, original) } {
             tracing::warn!(function = what, error = %e, "prompt text: hook not placed (the one before it stays, it notes nothing without the converter's)");
             return;
+        }
+        if rva == TOKEN_ICONS {
+            TOKEN_ICONS_HOOKED.store(true, Ordering::Release);
         }
     }
     tracing::info!(

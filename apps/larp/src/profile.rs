@@ -61,6 +61,7 @@ pub const DEFAULTS: &[(&str, &str)] = &[
     ("LARP_KEYMAP_SCREEN_REFRESH", "rebuild"),
     // Prompts and the keyboard's art.
     ("LARP_PROMPT_ICONS", "1"),
+    ("LARP_PROMPT_RING_ROUND", "0"),
     ("LARP_KEYBOARD_ART", "1"),
     ("LARP_LAST_INPUT", "1"),
     // Probes and log-only switches: off.

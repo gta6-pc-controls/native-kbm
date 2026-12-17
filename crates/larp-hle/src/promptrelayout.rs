@@ -176,6 +176,8 @@ unsafe extern "C" fn layout_hook(element: usize, mask: usize, r8: usize, r9: usi
     let given = unsafe { std::mem::transmute::<usize, LayoutFn>(ORIGINAL_LAYOUT.load(Ordering::Acquire))(element, mask, r8, r9) };
     let drew = DREW.with(|d| d.replace(drew_outer));
     LAYING_OUT.with(|l| l.set(outer));
+    // SAFETY: the title just laid out this live element on its UI thread.
+    unsafe { crate::keymapscreen::note_wide_layout(element, vtable, flags) };
     LAYOUTS.fetch_add(1, Ordering::Relaxed);
     LAST_FLAGS.store(flags, Ordering::Relaxed);
     if let Some(flags) = flags_to_keep(drew, flags)

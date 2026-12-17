@@ -19,10 +19,10 @@
 //! What it does: detours on the three builders note, per thread, the prompt
 //! being built; a detour on `0xbb77e0` runs the title's function, then, for
 //! an action the key table watches (`crate::keymap::prompt_watched`), hands
-//! the first text of the prompt being built to `crate::keymap::note_prompt`
-//! (the prompt is on screen when its text has the rule's marker). A key
-//! routed by prompt then goes to that action while the title keeps
-//! rebuilding the prompt (`LARP_PROMPT_ROUTE_MS`, default 250 ms).
+//! the prompt text and its owner to `crate::keymap::note_prompt_from`.
+//! An `@shown` rule can follow a widget or world prompt after a single build.
+//! For the keyboard page's clear hint, the builder's display token alone
+//! names the command the page reads (`crate::keymapscreen::footer_action`).
 //!
 //! These hooks are placed whatever the prompt probe says: the routes are
 //! gameplay, not a probe. With the prompt probe on (`diagnostics` builds,
@@ -80,8 +80,7 @@ thread_local! {
     /// The prompt `0x47e480` / `0xb1ea80` is filling on this thread (their `rdx`).
     static WORLD: Cell<usize> = const { Cell::new(0) };
     /// `0xb1ea80`'s widget / `0x47e480`'s world prompt (their `rcx`) on this
-    /// thread: the world prompt's frame stamp ends a `@shown` route
-    /// (`crate::keymap::note_prompt_world`); both for the prompt life probe.
+    /// thread. Both are lifetime signals and are also passed to the probe.
     static OWNER: Cell<(usize, usize)> = const { Cell::new((0, 0)) };
 }
 
@@ -128,11 +127,32 @@ unsafe extern "C" fn action_token_hook(records: usize, user_now: usize, out: *mu
     let original = ORIGINAL_ACTION_TOKEN.load(Ordering::Acquire);
     // SAFETY: as above.
     unsafe { std::mem::transmute::<usize, ActionTokenFn>(original)(records, user_now, out, id, user) };
+    if out.is_null() {
+        return;
+    }
     // SAFETY: the title's out slot, just written.
-    let hash = if out.is_null() { 0 } else { unsafe { out.read_unaligned() } };
+    let hash = unsafe { out.read_unaligned() };
+    if let Some(action) = crate::keymapscreen::footer_action(hash, || {
+        if OWNER.with(Cell::get).1 != 0 {
+            return None;
+        }
+        let prompt = match PROMPT.with(Cell::get) {
+            0 => WORLD.with(Cell::get),
+            prompt => prompt,
+        };
+        // SAFETY: the current builder owns this prompt until it returns.
+        unsafe { single_hint(prompt, id as u16, user as u8) }
+    }) {
+        // SAFETY: a nonzero hash came from the title's writable out slot.
+        // Only the builder's temporary token changes, never the action record.
+        unsafe { out.write_unaligned(action) };
+    }
     if hash != 0 && crate::keymap::prompt_watched(hash) {
-        crate::keymap::note_prompt(hash, &prompt_text_now());
-        crate::keymap::note_prompt_world(hash, OWNER.with(Cell::get).1);
+        // The token lookup alone is not a build (an empty @shown marker
+        // would otherwise revive a prompt even outside all three builders).
+        if PROMPT.with(Cell::get) != 0 || WORLD.with(Cell::get) != 0 {
+            crate::keymap::note_prompt_from(hash, &prompt_text_now(), OWNER.with(Cell::get));
+        }
         // The prompt life probe (`input-probes` builds, `LARP_PROMPT_LIFE_PROBE=1`).
         #[cfg(feature = "probes")]
         if crate::promptlife::active() {
@@ -147,6 +167,45 @@ unsafe extern "C" fn action_token_hook(records: usize, user_now: usize, out: *mu
             );
         }
     }
+}
+
+/// A footer has one action. Reject unrelated lookups nested in its builder.
+///
+/// # Safety
+/// A nonzero prompt belongs to a builder running on this thread.
+unsafe fn single_hint(prompt: usize, id: u16, user: u8) -> Option<String> {
+    if prompt < 0x1_0000 {
+        return None;
+    }
+    // SAFETY: the builder's count and first {id, user, flags} pair.
+    unsafe {
+        if crate::memcheck::read::<i32>(prompt + 0x84)? != 1
+            || crate::memcheck::read::<u16>(prompt + 0x6c)? != id
+            || crate::memcheck::read::<u8>(prompt + 0x6e)? != user
+        {
+            return None;
+        }
+        Some(prompt_string(prompt, 0x38))
+    }
+}
+
+#[cfg(test)]
+#[test]
+fn footer_label_belongs_only_to_its_single_action_pair() {
+    let mut prompt = [0u8; 0x88];
+    prompt[0x38..0x41].copy_from_slice(b"IB_DELETE");
+    prompt[0x47] = 0x80;
+    prompt[0x6c..0x6f].copy_from_slice(&[42, 1, 3]);
+    prompt[0x84] = 1;
+    let hint = |p: &[u8; 0x88], id, user| {
+        // SAFETY: the fixture contains the whole prompt and an inline string.
+        unsafe { single_hint(p.as_ptr() as usize, id, user) }
+    };
+    assert_eq!(hint(&prompt, 298, 3).as_deref(), Some("IB_DELETE"));
+    assert_eq!(hint(&prompt, 42, 3), None);
+    assert_eq!(hint(&prompt, 298, 2), None);
+    prompt[0x84] = 2;
+    assert_eq!(hint(&prompt, 298, 3), None);
 }
 
 /// The first text (`+0x38`) of the prompts this thread's builders work on now.

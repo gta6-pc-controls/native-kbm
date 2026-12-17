@@ -38,6 +38,8 @@ mod mouse;
 mod playstation;
 #[cfg_attr(not(any(windows, test)), expect(dead_code, reason = "only the Windows hook adds icons"))]
 mod native;
+#[cfg_attr(not(any(windows, test)), expect(dead_code, reason = "only the Windows hook rewrites hold rings"))]
+mod hold_ring;
 
 /// What the icon movie's button pictures become.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -159,6 +161,19 @@ const CELL_TWIPS: i32 = 1280;
 /// The cap's distance from the cell's edge and its corner radius.
 const CAP_MARGIN_TWIPS: i32 = 50;
 const CAP_RADIUS_TWIPS: i32 = 220;
+/// The wide key caps of the `gta6_pc_keycaps` set (`modifiers/SPACE.svg`,
+/// `ENTER.svg`, `BACKSPACE.svg` in a 120 px cell; `TAB.svg`, `CAPS.svg`,
+/// `L_SHIFT.svg` and the other modifiers in an 80 px cell): the cell widths in
+/// twips, and the cap inside them, 4 px from the cell's edges, 56 px tall,
+/// corners of 7 px (`rect x=4 y=4 width=112|72 height=56 rx=7`).
+const WIDE_CELL_80_TWIPS: i32 = 1600;
+const WIDE_CELL_120_TWIPS: i32 = 2400;
+/// Trailing room after a wide keycap, in the layout width/size table.
+/// Keep it in the asset's declared bounds too, but never paint it.
+const WIDE_CAP_GAP_TWIPS: i32 = 320;
+const WIDE_CAP_MARGIN_TWIPS: i32 = 80;
+const WIDE_CAP_HEIGHT_TWIPS: i32 = 1120;
+const WIDE_CAP_RADIUS_TWIPS: i32 = 140;
 /// The label's distance from the cell's edge.
 const LABEL_MARGIN_TWIPS: i32 = 250;
 /// The tallest a row of a label is drawn: half the cell, so that a letter
@@ -452,9 +467,9 @@ fn mouse_key(param: u32) -> Option<u8> {
 /// and [`WHEEL_DOWN_KEY`] here) nor 0x07 (reserved, kept out with the
 /// mouse's keys). The title's key table names none (larp-hle's test
 /// `aliases_are_no_real_key`). The one list: larp-hle's `keymap` takes it.
-pub const KEY_ALIAS_CODES: [u32; 24] = [
+pub const KEY_ALIAS_CODES: [u32; 32] = [
     0x97, 0x98, 0x99, 0x9A, 0x9B, 0x9C, 0x9D, 0x9E, 0x9F, 0x3A, 0x3B, 0x3C, 0x3D, 0x3E, 0x3F, 0x40, 0x0E, 0x0F, 0x5E, 0xB8,
-    0xB9, 0xE0, 0xFC, 0xE9,
+    0xB9, 0xE0, 0xFC, 0xE9, 0xEA, 0xEB, 0xEC, 0xED, 0xEE, 0xEF, 0xE3, 0xE4,
 ];
 /// The key each alias stands for (0 = not given), by its place in [`KEY_ALIAS_CODES`].
 static KEY_ALIASES: [AtomicU32; KEY_ALIAS_CODES.len()] = [const { AtomicU32::new(0) }; KEY_ALIAS_CODES.len()];
@@ -521,6 +536,36 @@ pub fn native_label(param: u32) -> Option<&'static str> {
         0..=0xFF => key_label_with(u8::try_from(param).ok()?, mouse),
         _ => None,
     }
+}
+
+/// The width in twips of the cell the key cap of `param` is drawn in: the
+/// wide cells of `gta6_pc_keycaps` for the keys its 80 px and 120 px SVGs
+/// picture (Space, Enter and Backspace; Tab, Caps, Shift, Ctrl, Alt, Home,
+/// Pause, PrtSc and ScrLk), else the 64 px cell. A routed key (an alias)
+/// takes the cell of the key it shows.
+fn key_cell_twips(param: u32) -> i32 {
+    let key = key_alias(param).unwrap_or(param);
+    match key {
+        // Backspace (0x08), Enter (0x0D) and Space (0x20).
+        0x08 | 0x0D | 0x20 => WIDE_CELL_120_TWIPS,
+        // Tab, Shift, Ctrl, Alt, Pause, Caps, Home, PrtSc, ScrLk and the right
+        // modifiers (0x10..=0x12, 0x13, 0x14, 0x24, 0x2C, 0x91, 0xA0..=0xA5).
+        0x09 | 0x10 | 0x11 | 0x12 | 0x13 | 0x14 | 0x24 | 0x2C | 0x91 | 0xA0 | 0xA1 | 0xA2 | 0xA3 | 0xA4 | 0xA5 => WIDE_CELL_80_TWIPS,
+        _ => CELL_TWIPS,
+    }
+}
+
+/// The width in pixels of the art of the native icon `number`
+/// (`Main_Button_<number>`): the wide key caps of `gta6_pc_keycaps` take
+/// their cell (80 or 120 px) plus the 16 px gap after the cap ([`WIDE_CAP_GAP_TWIPS`]);
+/// `None` for the stock 64 px cell (and for any number that is not a key's).
+pub fn wide_icon_width(number: u32) -> Option<f32> {
+    let param = number.checked_sub(KEY_ICONS)?;
+    if param > 0xFF {
+        return None;
+    }
+    let cell = key_cell_twips(param);
+    (cell != CELL_TWIPS).then(|| (cell + WIDE_CAP_GAP_TWIPS) as f32 / 20.0)
 }
 
 /// The native icon numbers the movie was given (bits of `0x100..0x700`:
@@ -761,8 +806,16 @@ const PREFERRED_KEYS: &[(PadControl, u8)] = &[(PadControl::A, VK_RETURN)];
 /// it binds to a pad source (the preferred key first), when the movie has
 /// that icon; with the key's source parameter.
 pub fn virtual_pad_icon(pad_param: u32) -> Option<(u32, u32)> {
+    virtual_pad_icon_with(pad_param, BOUND_KEYS.get().map(Vec::as_slice), native_icon)
+}
+
+fn virtual_pad_icon_with(
+    pad_param: u32,
+    bound: Option<&[(PadControl, Vec<u8>)]>,
+    icon: impl Fn(u32) -> Option<u32>,
+) -> Option<(u32, u32)> {
     let control = pad_control(pad_param)?;
-    let keys: Vec<u8> = match BOUND_KEYS.get() {
+    let keys: Vec<u8> = match bound {
         Some(bound) => {
             let all = bound
                 .iter()
@@ -780,7 +833,7 @@ pub fn virtual_pad_icon(pad_param: u32) -> Option<(u32, u32)> {
     };
     keys.into_iter()
         .map(key_param)
-        .find_map(|param| Some((native_icon(param)?, param)))
+        .find_map(|param| Some((icon(param)?, param)))
 }
 
 /// `movie` (the icon movie, as the style drew it) with an icon of its own
@@ -819,10 +872,12 @@ pub(crate) fn add_native_icons(
         // A mouse picture is round (the title's stick and face buttons); a
         // key keeps its square cap.
         let round = text.chars().all(mouse::is_mouse);
-        let Some(label) = label_in(&[text], &glyphs, round) else {
+        // The wide key caps of `gta6_pc_keycaps` take their own, wider cell.
+        let cell = if round { CELL_TWIPS } else { key_cell_twips(param) };
+        let Some(label) = label_in_cell(&[text], &glyphs, round, cell) else {
             continue;
         };
-        icons.push(capped(number, round, label));
+        icons.push(capped_in(number, round, cell, label));
         // Inside the title's round ring, a key's cap is round too.
         icons.extend(ring_variant(number, round, || label_in(&[text], &glyphs, true)));
     }
@@ -881,6 +936,13 @@ fn ring_variant(
 /// A new icon: the white cap (round or square) under the black label, the
 /// round one with the title's black ring in the label's shape.
 fn capped(number: u32, round: bool, label: Vec<Contour>) -> native::NewIcon {
+    capped_in(number, round, CELL_TWIPS, label)
+}
+
+/// [`capped`] in a cell `cell_twips` wide: a wide key cap
+/// ([`WIDE_CELL_80_TWIPS`], [`WIDE_CELL_120_TWIPS`]) or the stock 64 px one.
+/// A round cap is always the 64 px cell's.
+fn capped_in(number: u32, round: bool, cell_twips: i32, label: Vec<Contour>) -> native::NewIcon {
     if round {
         let mut black = round_ring();
         black.extend(label);
@@ -888,12 +950,17 @@ fn capped(number: u32, round: bool, label: Vec<Contour>) -> native::NewIcon {
             number,
             cap: vec![circle(ROUND_DISC_TWIPS, true)],
             label: black,
+            bounds: None,
         }
     } else {
+        // Record the wide logical cell (including the gap) in the bounds
+        // metadata. The painter sees just the visible rounded cap.
+        let bounds = (cell_twips != CELL_TWIPS).then(|| [0, 0, cell_twips + WIDE_CAP_GAP_TWIPS, CELL_TWIPS]);
         native::NewIcon {
             number,
-            cap: vec![cap()],
+            cap: vec![cap_in(cell_twips)],
             label,
+            bounds,
         }
     }
 }
@@ -938,24 +1005,45 @@ fn round_ring() -> Vec<Contour> {
 
 /// The key cap: a rounded square, clockwise.
 fn cap() -> Contour {
-    let (low, high) = (CAP_MARGIN_TWIPS, CELL_TWIPS - CAP_MARGIN_TWIPS);
-    let (near, far) = (low + CAP_RADIUS_TWIPS, high - CAP_RADIUS_TWIPS);
+    cap_in(CELL_TWIPS)
+}
+
+/// The key cap in a cell `cell_twips` wide, clockwise: the 64 px cell's
+/// rounded square (59 px, 2.5 px from the edges, corners of 11 px), or a wide
+/// cap of `gta6_pc_keycaps` (4 px from the edges, 56 px tall, corners of
+/// 7 px), wider than tall.
+fn cap_in(cell_twips: i32) -> Contour {
+    let (low, high, top, bottom, radius) = if cell_twips == CELL_TWIPS {
+        let low = CAP_MARGIN_TWIPS;
+        (low, CELL_TWIPS - low, low, CELL_TWIPS - low, CAP_RADIUS_TWIPS)
+    } else {
+        let low = WIDE_CAP_MARGIN_TWIPS;
+        (
+            low,
+            cell_twips - low,
+            low,
+            low + WIDE_CAP_HEIGHT_TWIPS,
+            WIDE_CAP_RADIUS_TWIPS,
+        )
+    };
+    let (near_x, far_x) = (low + radius, high - radius);
+    let (near_y, far_y) = (top + radius, bottom - radius);
     let point = |x, y| Point { x, y };
     let corner = |cx, cy, x, y| Edge::Curve {
         control: point(cx, cy),
         to: point(x, y),
     };
     Contour {
-        start: point(near, low),
+        start: point(near_x, top),
         edges: vec![
-            Edge::Line(point(far, low)),
-            corner(high, low, high, near),
-            Edge::Line(point(high, far)),
-            corner(high, high, far, high),
-            Edge::Line(point(near, high)),
-            corner(low, high, low, far),
-            Edge::Line(point(low, near)),
-            corner(low, low, near, low),
+            Edge::Line(point(far_x, top)),
+            corner(high, top, high, near_y),
+            Edge::Line(point(high, far_y)),
+            corner(high, bottom, far_x, bottom),
+            Edge::Line(point(near_x, bottom)),
+            corner(low, bottom, low, far_y),
+            Edge::Line(point(low, near_y)),
+            corner(low, top, near_x, top),
         ],
     }
 }
@@ -968,6 +1056,11 @@ fn label(keys: &[&str], glyphs: &HashMap<char, Glyph>) -> Option<Vec<Contour>> {
 
 /// [`label`], for the `round` cap ([`capped`]) or the square one.
 fn label_in(keys: &[&str], glyphs: &HashMap<char, Glyph>, round: bool) -> Option<Vec<Contour>> {
+    label_in_cell(keys, glyphs, round, CELL_TWIPS)
+}
+
+/// [`label_in`] in a cell `cell_twips` wide: the label is centred in it.
+fn label_in_cell(keys: &[&str], glyphs: &HashMap<char, Glyph>, round: bool, cell_twips: i32) -> Option<Vec<Contour>> {
     let rows: Vec<String> = if keys.len() == 4 {
         keys.chunks(2).map(<[&str]>::concat).collect()
     } else {
@@ -976,7 +1069,7 @@ fn label_in(keys: &[&str], glyphs: &HashMap<char, Glyph>, round: bool) -> Option
     // A label of mouse pictures alone fills the room: no letter beside it
     // to match.
     let mouse_only = keys.iter().flat_map(|key| key.chars()).all(mouse::is_mouse);
-    label_rows(&rows, glyphs, mouse_only, round)
+    label_rows_cell(&rows, glyphs, mouse_only, round, cell_twips)
 }
 
 /// `rows` of text placed in the cell, each row centred, from `glyphs`; as
@@ -985,6 +1078,18 @@ fn label_in(keys: &[&str], glyphs: &HashMap<char, Glyph>, round: bool) -> Option
 /// [`ROUND_MOUSE_TWIPS`] tall and the label's box stays inside
 /// [`ROUND_LABEL_RADIUS_TWIPS`]. `None` when a character has no glyph.
 fn label_rows(rows: &[String], glyphs: &HashMap<char, Glyph>, mouse_only: bool, round: bool) -> Option<Vec<Contour>> {
+    label_rows_cell(rows, glyphs, mouse_only, round, CELL_TWIPS)
+}
+
+/// [`label_rows`] in a cell `cell_twips` wide (the cell is always 64 px
+/// tall): a wide cap's label has the wider room.
+fn label_rows_cell(
+    rows: &[String],
+    glyphs: &HashMap<char, Glyph>,
+    mouse_only: bool,
+    round: bool,
+    cell_twips: i32,
+) -> Option<Vec<Contour>> {
     // Each row's contours, x from the row's start, y down from the first
     // row's baseline.
     let mut placed: Vec<Vec<Contour<EmPoint>>> = Vec::new();
@@ -1027,7 +1132,7 @@ fn label_rows(rows: &[String], glyphs: &HashMap<char, Glyph>, mouse_only: bool, 
     if !(widest > 0.0 && tallest_row > 0.0) {
         return None;
     }
-    let room = f64::from(CELL_TWIPS - 2 * LABEL_MARGIN_TWIPS);
+    let room = f64::from(cell_twips - 2 * LABEL_MARGIN_TWIPS);
     let tallest = match (mouse_only, round) {
         (true, true) => ROUND_MOUSE_TWIPS,
         (true, false) => room,
@@ -1040,7 +1145,8 @@ fn label_rows(rows: &[String], glyphs: &HashMap<char, Glyph>, mouse_only: bool, 
         // The box's corners inside the ring.
         scale = scale.min(ROUND_LABEL_RADIUS_TWIPS / (widest / 2.0).hypot((bottom - top) / 2.0));
     }
-    let middle = f64::from(CELL_TWIPS) / 2.0;
+    let middle_x = f64::from(cell_twips) / 2.0;
+    let middle_y = f64::from(CELL_TWIPS) / 2.0;
     let mut contours = Vec::new();
     for (row, (low, high)) in placed.iter().zip(&widths) {
         // Inside the cell by construction, so the conversion keeps the value.
@@ -1049,8 +1155,8 @@ fn label_rows(rows: &[String], glyphs: &HashMap<char, Glyph>, mouse_only: bool, 
             reason = "a position inside one icon cell"
         )]
         let twips = |[x, y]: EmPoint| Point {
-            x: (middle + (x - (low + high) / 2.0) * scale).round() as i32,
-            y: (middle + (y - (top + bottom) / 2.0) * scale).round() as i32,
+            x: (middle_x + (x - (low + high) / 2.0) * scale).round() as i32,
+            y: (middle_y + (y - (top + bottom) / 2.0) * scale).round() as i32,
         };
         contours.extend(row.iter().map(|contour| contour.map(twips)));
     }
@@ -1767,6 +1873,18 @@ mod tests {
     }
 
     #[test]
+    fn virtual_x_bound_to_ctrl_does_not_change_native_delete() {
+        use super::{native_icon_text, native_number, virtual_pad_icon_with};
+        for ctrl in [0x11, 0xa2] {
+            let bound = [(PadControl::X, vec![ctrl])];
+            let (icon, key) = virtual_pad_icon_with(0x3007, Some(&bound), native_number).unwrap();
+            assert_eq!(key, u32::from(ctrl));
+            assert_eq!(native_icon_text(icon), "Ctrl");
+            assert_eq!(native_icon_text(native_number(0x2e).unwrap()), "Del");
+        }
+    }
+
+    #[test]
     fn bound_keys_name_each_control_by_its_first_key_with_a_label() {
         use super::labels_for;
         let bound = vec![
@@ -2043,6 +2161,79 @@ mod tests {
         assert!(ring_variant(0x44C, false, label).is_none());
         // A label that cannot be placed.
         assert!(ring_variant(0x14C, false, || None).is_none());
+    }
+
+    /// The wide key caps of `gta6_pc_keycaps`: Space, Enter and Backspace in
+    /// a 120 px cell; Tab, Caps, Shift, Ctrl, Alt, Home, Pause, PrtSc and
+    /// ScrLk in an 80 px cell; their caps 4 px from the cell's edges and
+    /// 56 px tall; the other keys keep the 64 px cell.
+    #[test]
+    fn wide_keys_take_the_wide_cells_of_the_keycap_set() {
+        use super::{
+            CELL_TWIPS, WIDE_CELL_120_TWIPS, WIDE_CELL_80_TWIPS, cap_in, capped, capped_in, key_cell_twips,
+            label_in_cell, wide_icon_width,
+        };
+        for key in [0x20u32, 0x0D, 0x08] {
+            assert_eq!(key_cell_twips(key), WIDE_CELL_120_TWIPS, "{key:#x}");
+            assert_eq!(wide_icon_width(0x100 + key), Some(136.0), "{key:#x}");
+        }
+        for key in [
+            0x09u32, 0x10, 0xA0, 0xA1, 0x11, 0xA2, 0xA3, 0x12, 0xA4, 0xA5, 0x14, 0x24, 0x13, 0x2C, 0x91,
+        ] {
+            assert_eq!(key_cell_twips(key), WIDE_CELL_80_TWIPS, "{key:#x}");
+            assert_eq!(wide_icon_width(0x100 + key), Some(96.0), "{key:#x}");
+        }
+        for key in [u32::from(b'A'), 0x1B, 0x70] {
+            assert_eq!(key_cell_twips(key), CELL_TWIPS, "{key:#x}");
+            assert_eq!(wide_icon_width(0x100 + key), None, "{key:#x}");
+        }
+        // Not a key icon: a pad icon, a combined icon, a round variant.
+        for number in [30, 0x300, 0x44C] {
+            assert_eq!(wide_icon_width(number), None, "{number:#x}");
+        }
+
+        let bounds = |contour: &Contour| {
+            let points: Vec<Point> = contour.points().collect();
+            let low = |axis: usize| points.iter().map(|point| if axis == 0 { point.x } else { point.y }).min().unwrap();
+            let high = |axis: usize| points.iter().map(|point| if axis == 0 { point.x } else { point.y }).max().unwrap();
+            (low(0), high(0), low(1), high(1))
+        };
+        // 4 px (80 twips) from the cell's edges, 56 px (1120 twips) tall.
+        assert_eq!(bounds(&cap_in(WIDE_CELL_120_TWIPS)), (80, 2320, 80, 1200));
+        assert_eq!(bounds(&cap_in(WIDE_CELL_80_TWIPS)), (80, 1520, 80, 1200));
+        // The stock 64 px cap is as it was: 2.5 px from the edges.
+        assert_eq!(bounds(&cap_in(CELL_TWIPS)), (50, 1230, 50, 1230));
+
+        // A wide icon's art carries the gap after the cap on its right: the
+        // cap stays 4 px from the cell's left edge, the art's bounds reach
+        // the cell plus the gap.
+        let glyphs = squares("Space");
+        let label = label_in_cell(&["Space"], &glyphs, false, WIDE_CELL_120_TWIPS).unwrap();
+        let wide = capped_in(0x120, false, WIDE_CELL_120_TWIPS, label);
+        assert_eq!(wide.bounds, Some([0, 0, WIDE_CELL_120_TWIPS + 320, CELL_TWIPS]));
+        assert_eq!(bounds(&wide.cap[0]), (80, 2320, 80, 1200));
+        let glyphs = squares("Tab");
+        let label = label_in_cell(&["Tab"], &glyphs, false, WIDE_CELL_80_TWIPS).unwrap();
+        let wide = capped_in(0x109, false, WIDE_CELL_80_TWIPS, label);
+        assert_eq!(wide.bounds, Some([0, 0, WIDE_CELL_80_TWIPS + 320, CELL_TWIPS]));
+        assert_eq!(bounds(&wide.cap[0]), (80, 1520, 80, 1200));
+        // A stock key's art is the cell itself: no gap to add.
+        assert_eq!(capped(0x14D, false, Vec::new()).bounds, None);
+
+        // The label is centred in the wide cell, not the 64 px one.
+        for (text, cell) in [("Space", WIDE_CELL_120_TWIPS), ("Tab", WIDE_CELL_80_TWIPS)] {
+            let glyphs = squares(text);
+            let label = label_in_cell(&[text], &glyphs, false, cell).unwrap();
+            let points: Vec<Point> = label.iter().flat_map(Contour::points).collect();
+            let (x0, x1) = (
+                points.iter().map(|point| point.x).min().unwrap(),
+                points.iter().map(|point| point.x).max().unwrap(),
+            );
+            let middle = (x0 + x1) / 2;
+            assert!((middle - cell / 2).abs() <= 1, "{text}: {x0}..{x1} in {cell}");
+            // Inside the cap's horizontal room (the label margin each side).
+            assert!(x0 >= 250 && x1 <= cell - 250, "{text}: {x0}..{x1} in {cell}");
+        }
     }
 
     #[test]

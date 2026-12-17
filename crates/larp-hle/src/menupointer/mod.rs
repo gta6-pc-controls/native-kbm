@@ -488,6 +488,34 @@ pub(crate) fn map_ui_at(pos: [f32; 2]) -> bool {
     contains(&ui.header, pos) || ui.side.iter().any(|(_, r, at)| now.saturating_sub(*at) <= 300_000 && contains(r, pos))
 }
 
+/// A virtualized cell can be recycled at the very same address. A missing
+/// focus in this list cannot be restored from the previous widget pointer.
+fn visual_focus(current: u64, last: u64, cells_page: bool) -> u64 {
+    if current == 0 && !cells_page { last } else { current }
+}
+
+/// A patched settings list consumes wheel input through its scroll viewer.
+/// If no viewer is under the cursor, a wheel notch must not move selection.
+fn step_list_with_wheel(wheel: i32, list_scrolls: bool) -> bool {
+    wheel != 0 && !list_scrolls
+}
+
+/// Only act on the cell that actually got the focus. A focus move may
+/// have been refused or may have rebound a virtual row during the call.
+///
+/// # Safety
+/// The UI owner thread, live root and item of this look, as for focus_native.
+unsafe fn focus_mapping_cell(base: usize, st: &mut State, r: &Root, item: &Item, target: (u32, usize)) -> bool {
+    // SAFETY: the live navigation tree of this look.
+    unsafe {
+        if focused_widget(base, r.nav) != item.widget && !focus_native(base, st, r, item, "mapping cell") {
+            return false;
+        }
+        crate::keymaprow::note_focus(item.widget as usize);
+    }
+    crate::keymapscreen::focused_cell() == Some(target)
+}
+
 /// One look at `root`'s screen, from a call of the title on that screen's
 /// navigation (whatever thread runs it; `st` is held, so one look at a time).
 ///
@@ -615,10 +643,12 @@ unsafe fn tick(base: usize, st: &mut State, root: u64, thread: u32) {
             return;
         }
         // The focused item (the last one seen while it reads 0).
-        if r.focused != 0 {
-            st.last_focus = r.focused;
+        let cells_page = crate::keymaprow::cells_focus() && crate::keymapscreen::page_shown();
+        let focus = visual_focus(r.focused, st.last_focus, cells_page);
+        st.last_focus = focus;
+        if cells_page {
+            st.dimmed = 0;
         }
-        let focus = if r.focused != 0 { r.focused } else { st.last_focus };
         if focus != st.focus_logged {
             if st.focus_logged != 0
                 && now.saturating_sub(LAST_STEP_US.load(Ordering::Relaxed)) > STEP_WAIT_US
@@ -722,7 +752,7 @@ unsafe fn tick(base: usize, st: &mut State, root: u64, thread: u32) {
         let moves = MOVES.load(Ordering::Relaxed);
         let moved = moves != st.moves_seen;
         st.moves_seen = moves;
-        let suspended = HOVER_SUSPENDED.load(Ordering::Relaxed);
+        let suspended = HOVER_SUSPENDED.load(Ordering::Relaxed) || (cells_page && crate::keymapscreen::capturing());
         if moved
             && !suspended
             && let Some(item) = hit_item
@@ -753,17 +783,20 @@ unsafe fn tick(base: usize, st: &mut State, root: u64, thread: u32) {
         let focus = {
             // SAFETY: the owner thread (the focus after our change).
             let f = focused_widget(base, root);
-            if f != 0 {
-                st.last_focus = f;
-                f
-            } else {
-                st.last_focus
+            if cells_page && f != r.focused {
+                // The earlier observation preceded the native hover move.
+                crate::keymaprow::note_focus(f as usize);
             }
+            st.last_focus = visual_focus(f, st.last_focus, cells_page);
+            st.last_focus
         };
         st.focus_logged = focus;
         // The item the cursor stands for: changes only on a real move (a list
         // that scrolls under a still mouse does not move the hover or the focus).
-        if moved || suspended || !r.items.iter().any(|i| i.widget == st.pointer) {
+        if cells_page {
+            // A stationary pointer over a scrolled list cannot light another cell.
+            st.pointer = if !suspended && hit == focus { hit } else { 0 };
+        } else if moved || suspended || !r.items.iter().any(|i| i.widget == st.pointer) {
             st.pointer = if suspended { 0 } else { hit };
         }
         let pointer = st.pointer;
@@ -822,7 +855,6 @@ unsafe fn tick(base: usize, st: &mut State, root: u64, thread: u32) {
         // the focused cell went dark and lit again as the mouse crossed a row
         // (10/12 run 5: 36 of 178 cursor lines with focus_visual_off); there
         // the focused cell stays lit until the mouse is on another cell.
-        let cells_page = crate::keymaprow::cells_focus() && crate::keymapscreen::page_shown();
         if !on_map && !cells_page && !suspended && pointer == 0 && st.dimmed == 0 && focus != 0 && r.items.iter().any(|i| i.widget == focus) {
             // SAFETY: the owner thread; a live item of this look.
             highlight(base, focus, false);
@@ -1137,7 +1169,9 @@ unsafe fn tick(base: usize, st: &mut State, root: u64, thread: u32) {
                 // looked like one (10/12, stage 3: four clicks on the keys went to
                 // "click on a value control ... no adjustable handler", one landed).
                 // SAFETY: the owner thread; a live item.
-                let on_key_cell = ranged == 0 && crate::keymapscreen::page_shown() && keymap_cell_at(base, item.widget, x).is_some();
+                let on_key_cell = crate::keymapscreen::page_shown()
+                    && ((cells_page && crate::keymaprow::cell_slot(item.widget as usize).is_some())
+                        || (ranged == 0 && keymap_cell_at(base, item.widget, x).is_some()));
                 if !on_key_cell && (arrow.is_some() || on_bar) {
                     if r.focused != item.widget {
                         // SAFETY: the owner thread.
@@ -1174,12 +1208,10 @@ unsafe fn tick(base: usize, st: &mut State, root: u64, thread: u32) {
                     // A cell of the keyboard page's native row (`crate::keymaprow`
                     // step 6): the title's focus on that cell, then that cell's
                     // key (its own widget, not the half of the row).
-                    if r.focused != item.widget {
-                        // The owner thread.
-                        focus_native(base, st, r, &item, "click on a mapping cell");
-                    }
                     let capturing = crate::keymapscreen::capturing();
-                    let started = !capturing && crate::keymapscreen::click(row, slot);
+                    let started = !capturing
+                        && focus_mapping_cell(base, st, r, &item, (row, slot))
+                        && crate::keymapscreen::click(row, slot);
                     if started {
                         ACCEPTED.fetch_add(1, Ordering::Relaxed);
                     }
@@ -1436,11 +1468,8 @@ unsafe fn tick(base: usize, st: &mut State, root: u64, thread: u32) {
                 && let Some((row, slot)) = crate::keymaprow::cell_hit(item.widget as usize)
             {
                 // A cell of the native row (`crate::keymaprow` step 6): that cell's key.
-                if r.focused != item.widget {
-                    // The owner thread; a live item of this look.
-                    focus_native(base, st, r, &item, "right click on a mapping cell");
-                }
-                let cleared = crate::keymapscreen::clear_click(row, slot);
+                let cleared = focus_mapping_cell(base, st, r, &item, (row, slot))
+                    && crate::keymapscreen::clear_click(row, slot);
                 static CLINES: AtomicU32 = AtomicU32::new(0);
                 if CLINES.fetch_add(1, Ordering::Relaxed) < 40 {
                     tracing::info!(
@@ -1622,7 +1651,7 @@ unsafe fn tick(base: usize, st: &mut State, root: u64, thread: u32) {
             }
             return;
         }
-        if wheel != 0 {
+        if step_list_with_wheel(wheel, list_scrolls) {
             let mut leaf = r.items.iter().find(|i| i.widget == focus).map_or(r.nav, |i| i.leaf);
             // The keyboard page's two-cell rows: the focused leaf is the row's own
             // nav (its two cells side by side), whose axis is across, so the wheel
@@ -2799,6 +2828,18 @@ mod tests {
         assert!(q[0] >= 408.45 && q[0] < 899.1);
         // The Settings list (top 348) stays out of the band.
         assert!(!contains(&tab_band(&bar), [682.0, 348.0]));
+    }
+
+    #[test]
+    fn virtual_cells_never_relight_a_recycled_pointer_or_step_on_scroll() {
+        assert_eq!(visual_focus(0, 42, true), 0);
+        assert_eq!(visual_focus(73, 42, true), 73);
+        assert_eq!(visual_focus(0, 42, false), 42);
+        for wheel in [-1, 1] {
+            assert!(!step_list_with_wheel(wheel, true));
+            assert!(step_list_with_wheel(wheel, false));
+        }
+        assert!(!step_list_with_wheel(0, false));
     }
 
     #[test]

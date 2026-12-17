@@ -62,7 +62,10 @@
 //!   `KEY_*`/`MOUSE_*` the icon movie has an icon for, the key table's first
 //!   slot first (`crate::keymap`), else the list's first. After the title's walk
 //!   it logs, once per (action, device, icons): action → source → icon.
-//!   Two rules of the icon only (no key changes, nothing sent):
+//!   Rules of the icon only (no key changes, nothing sent):
+//!   - A visible `@shown` route or a FrontendMenu command can supply its
+//!     own key even if the walk only contains a pad source. FrontendMenu
+//!     commands never participate in gameplay button borrowing.
 //!   - An axis action has one binding per half (`[1] KEY_S`, `[2] KEY_W`)
 //!     and the walk gets one of them: when the walked keys are in a slot of
 //!     the action's axis rows of the key table (two keys or more), the
@@ -694,6 +697,8 @@ pub(crate) fn refresh_key_tables() {
     let tables = key_tables_of(&crate::keymap::bindings_in_mapper());
     let actions = tables.order.len();
     if publish_key_tables(tables) {
+        // The UI thread owns the prompt source. Coalesce edits until its next update.
+        KEYS_CHANGED.store(true, Ordering::Release);
         tracing::info!(
             actions_with_key_order = actions,
             "prompt icons: the key table's snapshot follows the keys now in the mapper (a rebind shows its new key)"
@@ -704,8 +709,8 @@ pub(crate) fn refresh_key_tables() {
 /// The action's keys in the key table's order, but with its route by prompt
 /// active (its prompt on screen now) the routed key's alias first: the icon
 /// shows the key that does it now ("Arrombar": F, not the R of the blow).
-fn key_order_now(hash: u32, order: &[u32]) -> std::borrow::Cow<'_, [u32]> {
-    match crate::keymap::prompt_alias_on_screen(hash) {
+fn key_order_now(order: &[u32], alias: Option<u32>) -> std::borrow::Cow<'_, [u32]> {
+    match alias {
         Some(alias) => {
             let mut keys = vec![alias];
             keys.extend(order.iter().copied().filter(|&k| k != alias));
@@ -872,6 +877,7 @@ fn group_stick_keys(axes: &HashMap<u32, [[Option<u32>; 4]; 2]>, a: u32, b: u32) 
 #[derive(Clone, Debug, PartialEq, Eq)]
 struct ButtonRow {
     action: u32,
+    frontend: bool,
     own_contexts: Vec<u32>,
     sources: Vec<u32>,
     /// The pad's buttons, sorted.
@@ -891,6 +897,7 @@ fn button_rows_of(bindings: &[crate::keymap::Binding]) -> Vec<ButtonRow> {
             buttons.dedup();
             ButtonRow {
                 action: b.action_hash,
+                frontend: b.group == "FrontendMenu",
                 own_contexts: b.own_contexts.clone(),
                 sources: b.sources.clone(),
                 buttons,
@@ -923,7 +930,9 @@ struct Borrowed {
 fn borrowed_key(rows: &[ButtonRow], action: u32, on: &[u32]) -> Option<Borrowed> {
     let own: Vec<&ButtonRow> = rows.iter().filter(|r| r.action == action).collect();
     let first = own.first()?;
-    if first.buttons.is_empty() || own.iter().any(|r| r.own_contexts.iter().any(|c| on.contains(c))) {
+    // FrontendMenu buttons name concrete commands even while SETTINGS
+    // has no frontend context on the stack. They are not pad synonyms.
+    if first.frontend || first.buttons.is_empty() || own.iter().any(|r| r.own_contexts.iter().any(|c| on.contains(c))) {
         return None;
     }
     let sources: Vec<u32> = own.iter().flat_map(|r| r.sources.iter().copied()).collect();
@@ -932,6 +941,7 @@ fn borrowed_key(rows: &[ButtonRow], action: u32, on: &[u32]) -> Option<Borrowed>
             .iter()
             .filter(|r| {
                 r.action != action
+                    && !r.frontend
                     && r.own_contexts.contains(&context)
                     && r.sources.iter().any(|s| sources.contains(s))
                     && r.buttons == first.buttons
@@ -1114,8 +1124,8 @@ struct Walk {
     on: bool,
     keyboard: bool,
     list: usize,
-    /// The action's key source picked: its item's `param` and `param2`.
-    chosen: Option<(u32, u32)>,
+    /// One visible source and the key it represents.
+    chosen: Option<Chosen>,
     /// Or the combined icon of the action's keys (an axis: `W` over `A S
     /// D`), with its keys.
     combo: Option<(u32, &'static [u32])>,
@@ -1316,7 +1326,13 @@ static UNKNOWN_CALLERS: LazyLock<Mutex<HashSet<usize>>> = LazyLock::new(Default:
 /// because pressed.
 fn gameplay_pick(seen: &[Option<BindingSeen>], order: Option<&[u32]>) -> (Option<usize>, bool) {
     let first = |fits: &dyn Fn(&BindingSeen) -> bool| seen.iter().position(|b| b.as_ref().is_some_and(fits));
-    if let Some(at) = first(&|b| b.active() && !b.inputs.is_empty()).or_else(|| first(&|b| b.active())) {
+    // Actually pressed / fired (`fired` or held/done states 5..=7) must beat idle-ready `state=4`,
+    // otherwise slot 1 sitting idle at `state=4` hides slot 2 (`MOUSE_LEFT`) when slot 2 is pressed.
+    if let Some(at) = first(&|b| b.pressed() && !b.inputs.is_empty())
+        .or_else(|| first(&|b| b.pressed()))
+        .or_else(|| first(&|b| b.active() && !b.inputs.is_empty()))
+        .or_else(|| first(&|b| b.active()))
+    {
         return (Some(at), true);
     }
     let by_order = order.and_then(|wanted| {
@@ -1418,6 +1434,50 @@ fn action_text(action: Option<(u16, u8)>) -> (String, u32) {
     (name, hash)
 }
 
+/// One source of the title's walk. A pad-only binding can still represent
+/// a native key. Only this source emits it, even on a multi-button walk.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct Chosen {
+    source: u32,
+    key: u32,
+    second: u32,
+}
+
+fn choose_button(
+    table: Option<(u32, &KeyTables)>,
+    alias: Option<u32>,
+    candidates: &[(u32, u32)],
+    pad: Option<u32>,
+    icon: impl Fn(u32) -> Option<u32>,
+) -> Option<Chosen> {
+    let order = table.and_then(|(hash, t)| t.order.get(&hash)).map_or(&[][..], Vec::as_slice);
+    let preferred = key_order_now(order, alias)
+        .iter()
+        .find_map(|&wanted| candidates.iter().copied().find(|&(param, _)| param == wanted));
+    let walked = preferred.or_else(|| candidates.first().copied());
+    let source = walked.map(|(p, _)| p).or(pad)?;
+
+    // A live @shown route names the physical key, including when the title
+    // walks only the pad binding. Never use an alias missing from this snapshot.
+    let routed = alias
+        .filter(|a| order.contains(a) && table.is_some_and(|(hash, _)| crate::keymap::shown_route(hash)))
+        .and_then(crate::keymap::alias_key);
+    // A frontend command can also be looked up outside its own contexts.
+    // Fall back to the published slot before consulting the virtual pad.
+    let mapped = routed.or_else(|| {
+        if preferred.is_some() || pad.is_none() {
+            return None;
+        }
+        let (hash, t) = table?;
+        let row = t.button_rows.iter().find(|r| r.action == hash && r.frontend)?;
+        row.key.or_else(|| crate::keymapscreen::footer_fallback(hash))
+    });
+    if let Some(key) = mapped.filter(|&k| icon(k).is_some()) {
+        return Some(Chosen { source, key, second: NO_SOURCE });
+    }
+    walked.map(|(key, second)| Chosen { source, key, second })
+}
+
 /// The key source of an action's sources to show, with the keyboard.
 ///
 /// # Safety
@@ -1442,6 +1502,7 @@ unsafe fn pick(sources: usize, walk: &mut Walk) {
             return;
         }
         let mut candidates: Vec<(u32, u32)> = Vec::new();
+        let mut pad = None;
         let mut keys: Vec<u32> = Vec::new();
         for i in 0..count as usize {
             let item = items + i * 12;
@@ -1460,6 +1521,9 @@ unsafe fn pick(sources: usize, walk: &mut Walk) {
             // `PAD_LLEFT` alone); keys fall back to the icon function, for both.
             if flags & HIDDEN_ITEM != 0 {
                 continue;
+            }
+            if param & 0xf000 == 0x3000 {
+                pad.get_or_insert(param);
             }
             if is_key_or_mouse(param) && native_icon(param).is_some() {
                 candidates.push((param, param2));
@@ -1504,21 +1568,19 @@ unsafe fn pick(sources: usize, walk: &mut Walk) {
         {
             walk.append = Some(icon);
         }
-        let preferred = hash.zip(tables.as_deref()).and_then(|(hash, t)| {
-            key_order_now(hash, t.order.get(&hash)?)
-                .iter()
-                .find_map(|&wanted| candidates.iter().copied().find(|&(param, _)| param == wanted))
-        });
-        walk.chosen = preferred.or_else(|| candidates.first().copied());
+        let alias = hash.and_then(crate::keymap::prompt_alias_on_screen);
+        let table = hash.zip(tables.as_deref());
+        walk.chosen = choose_button(table, alias, &candidates, pad.filter(|_| crate::keymap::requested()), native_icon);
         // The action drawn where the title does not read it (none of its
         // bindings live in the lookup just before this walk, none of its own
         // contexts on): the key of the action of the same pad button in the
         // context on ([`borrowed_key`]).
-        if let (Some((_, p2)), Some(hash), Some(rows), Some(action)) = (walk.chosen, hash, tables.as_deref().map(|t| t.button_rows.as_slice()), action)
-            && p2 == NO_SOURCE
+        if let (Some(chosen), Some((hash, tables)), Some(action)) = (walk.chosen, table, action)
+            && chosen.second == NO_SOURCE
+            && alias.is_none()
             && lookup == Some((action, false))
             && let Some(borrowed) =
-                borrowed_key(rows, hash, &crate::contextprobe::contexts_now(BORROW_ASKED_US))
+                borrowed_key(&tables.button_rows, hash, &crate::contextprobe::contexts_now(BORROW_ASKED_US))
             && native_icon(borrowed.key).is_some()
         {
             walk.stand_in = Some(borrowed);
@@ -1665,7 +1727,12 @@ struct BindingSeen {
 }
 
 impl BindingSeen {
-    /// Pressed now: fired, or in one of [`ACTIVE_STATES`].
+    /// Actually pressed/held/fired right now (`fired` or state 5..=7; excludes idle-ready `state=4`).
+    fn pressed(&self) -> bool {
+        self.fired || (5..=7).contains(&self.state)
+    }
+
+    /// Active or ready now: fired, or in one of [`ACTIVE_STATES`].
     fn active(&self) -> bool {
         self.fired || ACTIVE_STATES.contains(&self.state)
     }
@@ -1789,7 +1856,7 @@ unsafe fn put_key_binding_first(armed: Armed, key: usize, vector: usize) {
         let tables = key_tables();
         let order = action_hash(id, user)
             .zip(tables.as_deref())
-            .and_then(|(hash, t)| Some(key_order_now(hash, t.order.get(&hash)?)));
+            .and_then(|(hash, t)| Some(key_order_now(t.order.get(&hash)?, crate::keymap::prompt_alias_on_screen(hash))));
         // The first binding that holds one of the action's keys, in the key
         // table's order, among those `fits` accepts.
         let by_order = |fits: &dyn Fn(&BindingSeen, u32) -> bool| {
@@ -2030,6 +2097,40 @@ fn list_count(list: usize) -> i32 {
     unsafe { ((list + LIST_COUNT) as *const i32).read_unaligned() }
 }
 
+fn source_icon(
+    walk: &Walk,
+    param: u32,
+    title: impl FnOnce() -> i32,
+    native_icon: impl Fn(u32) -> Option<u32>,
+    virtual_pad_icon: impl Fn(u32) -> Option<(u32, u32)>,
+) -> (i32, Why) {
+    let kind = param & 0xf000;
+    if !walk.keyboard {
+        (title(), Why::Title)
+    } else if is_key_or_mouse(param)
+        && let Some((icon, keys)) = walk.combo
+    {
+        if keys.contains(&param) { (icon as i32, Why::NativeKey) } else { (title(), Why::Title) }
+    } else if let Some(chosen) = walk.chosen
+        && (param == chosen.source || (param == chosen.second && is_key_or_mouse(param)))
+    {
+        let key = if param == chosen.source { walk.stand_in.map_or(chosen.key, |b| b.key) } else { param };
+        match native_icon(key) {
+            Some(icon) => (icon as i32, Why::NativeKey),
+            None => (title(), Why::Title),
+        }
+    } else if kind == 0x3000 && (walk.chosen.is_some() || walk.combo.is_some()) {
+        (-1, Why::PadHidden)
+    } else if kind == 0x3000 {
+        match virtual_pad_icon(param) {
+            Some((icon, _)) => (icon as i32, Why::VirtualKey),
+            None => (title(), Why::Title),
+        }
+    } else {
+        (title(), Why::Title)
+    }
+}
+
 /// In place of `0x1b4e7c0`.
 unsafe extern "C" fn icon_hook(param: u32, a2: u32, a3: u32) -> i32 {
     // SAFETY: the copy of the leaf's first instructions, with the title's arguments.
@@ -2038,32 +2139,9 @@ unsafe extern "C" fn icon_hook(param: u32, a2: u32, a3: u32) -> i32 {
     if !walk.on {
         return title();
     }
-    let kind = param & 0xf000;
-    let (icon, why) = if !walk.keyboard {
-        (title(), Why::Title)
-    } else if is_key_or_mouse(param)
-        && let Some((icon, keys)) = walk.combo
-    {
-        if keys.contains(&param) { (icon as i32, Why::NativeKey) } else { (title(), Why::Title) }
-    } else if is_key_or_mouse(param) {
-        // The chosen key, or the key of the action of the same pad button in
-        // the context on ([`borrowed_key`]) in its place.
-        let stand_in = walk.stand_in.and_then(|b| native_icon(b.key));
-        match (walk.chosen, native_icon(param)) {
-            (Some((p, _)), Some(icon)) if param == p => (stand_in.unwrap_or(icon) as i32, Why::NativeKey),
-            (Some((_, p2)), Some(icon)) if param == p2 => (icon as i32, Why::NativeKey),
-            _ => (title(), Why::Title),
-        }
-    } else if kind == 0x3000 && (walk.chosen.is_some() || walk.combo.is_some()) {
-        (-1, Why::PadHidden)
-    } else if kind == 0x3000 && fallback_virtual() {
-        match virtual_pad_icon(param) {
-            Some((icon, _)) => (icon as i32, Why::VirtualKey),
-            None => (title(), Why::Title),
-        }
-    } else {
-        (title(), Why::Title)
-    };
+    let (icon, why) = source_icon(&walk, param, title, native_icon, |pad| {
+        if fallback_virtual() { virtual_pad_icon(pad) } else { None }
+    });
     // Never more icons than the list has room for, nor one icon twice.
     let given = &walk.gave[..usize::from(walk.given).min(walk.gave.len())];
     let icon = if why != Why::Title
@@ -2150,7 +2228,7 @@ fn report(walk: &Walk) {
     for (slot, &&(_, icon, _)) in icons.iter_mut().zip(shown.iter().filter(|g| g.1 >= 0)) {
         *slot = icon;
     }
-    let chosen = walk.chosen.map_or(NO_SOURCE, |(p, _)| p);
+    let chosen = walk.chosen.map_or(NO_SOURCE, |c| c.key);
     let key = (action.map_or(0xffff, |(id, _)| id), walk.keyboard, chosen, icons);
     let new = {
         let mut log = LOG.lock().unwrap_or_else(|e| e.into_inner());
@@ -2174,12 +2252,12 @@ fn report(walk: &Walk) {
             .map(|&p| param_label(p))
             .collect::<Vec<_>>()
             .join(",");
-        let borrowed = walk.stand_in.zip(walk.chosen).map(|(b, (p, _))| {
+        let borrowed = walk.stand_in.zip(walk.chosen).map(|(b, chosen)| {
             format!(
                 "{} in place of {} (the action is not read here: none of its bindings live, none of its own contexts on; \
                  the key of {} of the same pad button in context {})",
                 param_label(b.key),
-                param_label(p),
+                param_label(chosen.key),
                 action_by_hash(b.action).map_or_else(|| format!("{:#010x}", b.action), str::to_owned),
                 crate::contextprobe::context_label(b.context)
             )
@@ -2194,8 +2272,9 @@ fn report(walk: &Walk) {
                     "the action's key sources, one combined icon"
                 }
             ),
-            (Some((p, p2)), _) if p2 != NO_SOURCE => format!("{} + {} (the action's key source)", param_label(p), param_label(p2)),
-            (Some((p, _)), _) => format!("{} (the action's key source)", param_label(p)),
+            (Some(c), _) if c.second != NO_SOURCE => format!("{} + {} (the action's key source)", param_label(c.key), param_label(c.second)),
+            (Some(c), _) if c.source != c.key => format!("{} (from {})", param_label(c.key), param_label(c.source)),
+            (Some(c), _) => format!("{} (the action's key source)", param_label(c.key)),
             (None, Some(&(pad, _, _))) => format!(
                 "{} (no key source: the stand-in pad's key {})",
                 param_label(pad),
@@ -2412,12 +2491,13 @@ unsafe extern "C" fn device_event_hook() {
         seen => Some(seen as u8),
     };
     let source_ok = PROMPT_SOURCE_OK.load(Ordering::Relaxed) && prompt_source_made();
-    if bump_prompt_source(seen, now, source_ok) {
+    let rebound = source_ok && now != NO_DEVICE && KEYS_CHANGED.swap(false, Ordering::AcqRel);
+    if rebound || bump_prompt_source(seen, now, source_ok) {
         bump_prompt_source_now(now);
     }
     // The text elements built once (the start screen) lay out again
     // (`crate::promptrelayout`, `LARP_PROMPT_RELAYOUT`).
-    if seen.is_some_and(|seen| seen != now) && now != NO_DEVICE {
+    if rebound || (seen.is_some_and(|seen| seen != now) && now != NO_DEVICE) {
         crate::promptrelayout::after_device_change(now);
     }
     crate::promptrelayout::tick(now);
@@ -2494,6 +2574,8 @@ const PROMPT_SOURCE_VERSION: usize = 0x9c;
 const PROMPT_SOURCE_VERSION_2: usize = 0xa0;
 /// The bump's code and the vtable's slot +0x20 pointing at it were compared at install.
 static PROMPT_SOURCE_OK: AtomicBool = AtomicBool::new(false);
+/// A new binding snapshot needs one prompt refresh on the title thread.
+static KEYS_CHANGED: AtomicBool = AtomicBool::new(false);
 static PROMPT_SOURCE_LINES: AtomicU64 = AtomicU64::new(0);
 
 type BumpFn = unsafe extern "C" fn(usize);
@@ -2775,6 +2857,13 @@ mod tests {
         // Fired, whatever its state.
         let fired = [seen(true, 0, false, &[PAD_A]), seen(true, 0, true, &[KEY_E])];
         assert_eq!(gameplay_pick(&fired, None), (Some(1), true));
+        // Slot 2 pressed/fired beats slot 1 sitting idle-ready at state=4.
+        let slot2_fired = [
+            seen(true, 4, false, &[PAD_A]),
+            seen(true, 4, false, &[KEY_E]),
+            seen(true, 7, true, &[KEY_F]),
+        ];
+        assert_eq!(gameplay_pick(&slot2_fired, None), (Some(2), true));
         // Pressed bindings with a key first, before one without.
         let both = [seen(true, 6, false, &[]), seen(true, 6, false, &[KEY_E])];
         assert_eq!(gameplay_pick(&both, None), (Some(1), true));
@@ -2836,6 +2925,79 @@ mod tests {
     const NUMPAD8: u32 = 0x68;
     const NUMPAD5: u32 = 0x65;
 
+    #[test]
+    fn frontend_actions_do_not_exchange_keys_with_gameplay() {
+        let rows = button_rows_of(&crate::keymap::sim::default_bindings());
+        let delete = joaat("INPUT_FRONTEND_DELETE");
+        let script = joaat("INPUT_SCRIPT_RLEFT");
+        let pair: Vec<_> = rows.into_iter().filter(|r| r.action == delete || r.action == script).collect();
+        assert!(pair.iter().any(|r| r.action == script && r.key == Some(0xa2) && r.own_contexts.contains(&0x6603_ad5f)));
+        assert_eq!(borrowed_key(&pair, delete, &[0x6603_ad5f]), None);
+        assert_eq!(borrowed_key(&pair, script, &[0x0c80_cac7]), None);
+    }
+
+    #[test]
+    fn frontend_delete_uses_the_published_slot_even_on_a_pad_only_walk() {
+        use super::{NO_SOURCE, Walk, Why, choose_button, key_tables_of, source_icon};
+        use larp_game::prompts::{native_icon_text, native_number};
+        let mut bindings = crate::keymap::sim::default_bindings();
+        let delete = joaat("INPUT_FRONTEND_DELETE");
+        let index = bindings.iter().position(|b| b.action_hash == delete).unwrap();
+        assert_eq!(bindings[index].keys[0], Some(0x2e));
+        let draw = |walk: &Walk, param| {
+            source_icon(walk, param, || 32, native_number, |pad| {
+                assert_eq!(pad, 0x3007);
+                Some((0x111, 0x11)) // controls.ini: X = Ctrl
+            })
+        };
+        let mut walk = Walk { keyboard: true, ..Walk::default() };
+        assert_eq!(draw(&walk, 0x3007), (0x111, Why::VirtualKey));
+        for (keys, expected) in [([Some(0x2e), None], 0x12e), ([Some(KEY_Q), Some(0x2e)], 0x151), ([None, Some(KEY_G)], 0x147)] {
+            bindings[index].keys = keys;
+            let t = key_tables_of(&bindings);
+            walk.stand_in = borrowed_key(&t.button_rows, delete, &[0x6603_ad5f]);
+            walk.chosen = choose_button(Some((delete, &t)), None, &[], Some(0x3007), native_number);
+            assert_eq!(draw(&walk, 0x3007), (expected, Why::NativeKey));
+            walk.keyboard = false;
+            assert_eq!(draw(&walk, 0x3007), (32, Why::Title));
+            walk.keyboard = true;
+            let key = keys.into_iter().flatten().next().unwrap();
+            walk.chosen = choose_button(Some((delete, &t)), None, &[(key, NO_SOURCE)], Some(0x3007), native_number);
+            assert_eq!(draw(&walk, key), (expected, Why::NativeKey));
+            assert_eq!(draw(&walk, 0x3007), (-1, Why::PadHidden));
+            let rs = joaat("INPUT_FRONTEND_RS");
+            let other = choose_button(Some((rs, &t)), None, &[], Some(0x300d), native_number).unwrap();
+            assert_eq!(other.key, 0xa2);
+        }
+        bindings[index].keys = [None, None];
+        let unbound = key_tables_of(&bindings);
+        walk.chosen = choose_button(Some((delete, &unbound)), None, &[], Some(0x3007), native_number);
+        assert_eq!(draw(&walk, 0x3007), (0x12e, Why::NativeKey));
+        assert_eq!(native_icon_text(0x12e), "Del");
+    }
+
+    #[test]
+    fn shown_routes_supply_the_key_for_a_hold_ring_even_without_a_key_source() {
+        use super::{NO_SOURCE, Walk, Why, choose_button, key_tables_of, source_icon};
+        use larp_game::prompts::{native_number, ring_number};
+        let bindings = crate::keymap::sim::default_bindings();
+        let tables = key_tables_of(&bindings);
+        for (id, pad, key) in [("INPUT_INTERACT_LOCKON_POS", 0x3006, KEY_R), ("INPUT_INTERACT_LOCKON_NEG", 0x3007, 0x46)] {
+            let row = bindings.iter().find(|b| b.id == id).unwrap();
+            let table = Some((row.action_hash, &tables));
+            let alias = crate::keymap::routed_param(row, key).unwrap();
+            assert!(choose_button(table, None, &[], Some(pad), native_number).is_none());
+            for candidates in [&[][..], &[(alias, NO_SOURCE)][..], &[(KEY_Q, NO_SOURCE)][..]] {
+                let chosen = choose_button(table, Some(alias), candidates, Some(pad), native_number);
+                let walk = Walk { keyboard: true, chosen, ..Walk::default() };
+                let source = candidates.first().map_or(pad, |p| p.0);
+                let (icon, why) = source_icon(&walk, source, || 32, native_number, |_| panic!("virtual pad"));
+                assert_eq!(why, Why::NativeKey);
+                assert_eq!(ring_number(icon as u32), Some(0x400 + key));
+            }
+        }
+    }
+
     /// The heal hint (09/12, 04:41:58: `0x92FC1FFF` asked, `OnFoot`) draws
     /// `INPUT_GAME_MENU_OPTION` (pad X, Space), which no context on owns; the
     /// X of the hint's context is `INPUT_HUD_QUICK_SELECT_QUICK_USE_PRIMARY`: G
@@ -2883,6 +3045,7 @@ mod tests {
     fn keys_that_differ_or_no_context_on_leave_the_actions_own() {
         let row = |action: u32, own: &[u32], key: Option<u32>| ButtonRow {
             action,
+            frontend: false,
             own_contexts: own.to_vec(),
             sources: vec![0x609f_2af8],
             buttons: vec!["PAD_RLEFT".to_owned()],

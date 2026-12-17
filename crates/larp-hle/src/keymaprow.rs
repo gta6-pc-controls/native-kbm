@@ -19,7 +19,7 @@
 //!    today) or, with `LARP_KEYMAP_ROW_DESC=1`, the one whose value column
 //!    shows the row's `Description` as rich text (the keys, as icons, on the
 //!    right); at stage 3 the two-cell row whose row (not its cells) takes the
-//!    focus (`larp_keymap_row_sem_nav`); from stage 4 the two-cell row whose
+//!    focus (`larp_keymap_row_sem_nav`); at stages 4-7 the two-cell row whose
 //!    cells take the focus (`larp_keymap_row`): its root keeps only an empty
 //!    `uiScreenNavigationBehavior` `itemNav` over the cells' `rowNav`, so the
 //!    list's nav walks its items by index, the whole list
@@ -46,7 +46,7 @@
 //! The two-cell row's steps (stage 3 and on):
 //! 3. our rows get a copy of the `GeneralInfo` vtable whose slot 2 (the
 //!    parser structure the bindings read members through) is the title's
-//!    `0x2019fead` (`Converter` +0x58, `Transition` +0x5c over the rows'
+//!    int value row (0x709e5081), derived from 0x2019fead (`Converter` +0x58, `Transition` +0x5c over the rows'
 //!    `Name`/`Description`/`Enabled`), and our rows' `+0x58`/`+0x5c` hold
 //!    the cells' text keys (their words: the key's icon token and name, set
 //!    by `crate::keymapscreen`); the label keeps only the action's name;
@@ -65,11 +65,9 @@
 //!    footer). The waiting cell shows "..." in the selection colour (no
 //!    reflected bool for a flash).
 //!
-//! Every step is a function returning `Result<_, RowError>`; any failure logs
-//! `keymap row: step N (<name>) failed: <reason> — page falls back to the
-//! current single-column rows` at error level, the stage drops to 0 and the
-//! page is rebuilt as before, the title keeps running. Each step's success
-//! logs one `keymap row: step N ok ...` line per page opening. Every read of
+//! A failed step returns RowError and requests a rebuild. With the first
+//! two hooks in place, a failed two-cell row falls back to stage 2. Earlier
+//! failures use the original single-column rows. Every read of
 //! the title's memory goes through `crate::memcheck`; every hook compares
 //! build 1.0.2.1's bytes first; writes into the title's objects only after
 //! their class is checked, on the thread that builds them. Nothing in a hook
@@ -199,7 +197,7 @@ const GENERAL_INFO_STRUCTURE_FN: usize = 0x0239_f9b0;
 /// is `0x2019fead` above: the same members at the same offsets, plus
 /// `DisplayValue` +0x68 (text), `Value` +0x6c, `Minimum` +0x70, `Maximum`
 /// +0x74, `Step` +0x78 (int32). `Value` holds the focused row's selected
-/// cell (1, 2) for the cells' highlight at stage 3 (the row focuses as a
+/// cell (1, 2) for the cells' highlight at stage 8 (the row focuses as a
 /// whole); the rows' pool element (0x90) holds it.
 const ROW_STRUCTURE_FN: usize = 0x05ca_54e0;
 /// Up to the `jne` of "already made" (`mov rsi, [rip+..]` = `0x687ddf8`).
@@ -457,7 +455,7 @@ pub(crate) const TYPE_ROW: u32 = hash_exact("LarpKeymapRow");
 /// The cells' `CodeEventOp` hashes (`uiGenericEventData_HashString`).
 const EVENT_CELL: [u32; 2] = [joaat("larp_keymap_cell_1"), joaat("larp_keymap_cell_2")];
 const EVENT_CLEAR: [u32; 2] = [joaat("larp_keymap_clear_1"), joaat("larp_keymap_clear_2")];
-/// The row's own selectables (stage 3: the row focuses as a whole): remap
+/// The row's own selectables (stages 3 and 8, whole-row focus): remap
 /// and clear the selected cell.
 const EVENT_ROW_REMAP: u32 = joaat("larp_keymap_row_remap");
 const EVENT_ROW_CLEAR: u32 = joaat("larp_keymap_row_clear");
@@ -474,7 +472,7 @@ const STACK_NAMES: [u32; 2] = [hash_exact("STACK_Cells"), joaat("STACK_Cells")];
 /// `crate::keymapscreen` gives it the page's words, `keymap_page.hint_remap`).
 /// The "delete" hint is the title's own `IB_DELETE`.
 pub(crate) const HINT_REMAP: &str = "larp_km_hint_remap";
-const HINT_DELETE: &str = "IB_DELETE";
+pub(crate) const HINT_DELETE: &str = "IB_DELETE";
 
 /// The name of the row root's navigation at stages 4..7 (`row_from`).
 pub(crate) const ITEM_NAV: &str = "itemNav";
@@ -506,10 +504,8 @@ const P_ROW_DATA: usize = 4;
 
 /// Our prefabs: the copy of `GeneralInfo` with an `Id` of ours (stage 2),
 /// the one whose value column shows the row's `Description`
-/// (`LARP_KEYMAP_ROW_DESC=1`), the two-cell row focused as a whole (stage
-/// 3) and the two-cell row whose cells focus (stage 4 on). Their ids are the
-/// ones of the study's prefabs (`RE\ui\linha-teclas-l1-dados\prefab`): same
-/// hashes, same documents but the remap hint.
+/// (`LARP_KEYMAP_ROW_DESC=1`), whole-row focus (stage 3), native cell
+/// focus (stages 4-7), and whole-row focus with a Value binding (stage 8).
 const PREFABS: [Prefab; 5] = [
     Prefab { file: "larp_generalinfo_copia", id: "larp/keymap/larp_generalinfo_copia", build: patch_copy },
     Prefab { file: "larp_keymap_valor", id: "larp/keymap/larp_keymap_valor", build: patch_desc },
@@ -718,39 +714,46 @@ fn styled_state(name: Option<&str>, conversion: &str, path: &str) -> Node {
     typed("Item", "uiBehaviorStyledState", c)
 }
 
-/// One key cell (`n` = 1 or 2), 200 px wide as RDR2's: its box (`RECT_Bg`)
-/// and the key (`TXT_Key`): `Text <- Converter` (cell 1) / `Transition`
-/// (cell 2) as rich text, the key's icon token and name in our words. Those
-/// are the only two text members a row object can reflect besides `Name`
-/// and `Description` (the structure our rows get, [`CELL_STRUCTURE`]): the
-/// bindings read a context's member through its parser structure, so a
-/// member it does not reflect (a `Key1Text` of ours) stays empty. `focus`:
-/// the cell takes the focus, the remap/delete selectables and the focus
-/// colours (stage 4 on); without it the cell is drawing only (stage 3).
-///
-/// A `rage__fwuiPanel`, not a grid (10/12 run 4: the grid cell had its own
-/// rect, took the focus and the hover, and drew nothing): of the title's
-/// 1726 `rage__fwuiGrid` all but one have `rage__GridParams` or a `Style`
-/// that brings them, ours had neither, so its children had no room [I]; a
-/// panel lays its children over each other with no parameters (the row's
-/// own `PRE_Divider`; 270 focusable panels in the title's documents).
-/// Measured on 10/12 (run 5, a fixed "T1"/"T2" beside the key): the panel
-/// cell draws, focuses and shows its key (`Text <- Converter/Transition`).
-/// How the two-cell row takes the focus.
+/// The focus owner determines how a cell is drawn.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum RowMode {
-    /// Stage 3: the row focuses as a whole (the list's own navigation, all
-    /// its rows); the selected cell shown in the selection colour.
+    /// Stage 3: the row focuses, the text marks the selected slot.
     Row,
-    /// Stages 4-7: each cell focuses (a nav per row; the list stops at the
-    /// rows it made, 10/12).
+    /// Stages 4-7: itemNav keeps list virtualization, rowNav focuses each cell.
     Cells,
-    /// Stage 8: the row focuses as a whole and the selected cell is drawn by
-    /// the data (`Value` = the selected cell, the focus box when the row is
-    /// focused); the row's own remap/delete selectables.
+    /// Stage 8: the row focuses and publishes the selected slot through Value.
     RowData,
 }
 
+/// The focusable is on the panel itself. Its direct child can bind locally,
+/// as RECT_Highlight_Stroke does in the title's button prefabs. Never walk
+/// up to the list item: the number of containers above a cell can change.
+const CELL_FOCUSED: &str = "^.^.BehaviorSet.Behaviors.focusable.Focused";
+const CELL_BACKGROUND: &str = "common_controls+list_item_background_with_outline";
+
+fn cell_background(mode: RowMode) -> Node {
+    let mut rect = vec![layout(vec![], "CONTENT_MODE_AUTO", "CONTENT_MODE_AUTO", "HALIGN_STRETCH", "VALIGN_STRETCH")];
+    let style = if mode == RowMode::Cells {
+        // Only the focused cell paints over the row's neutral background.
+        // Hover or recycling alone must not leave a second selection painted.
+        rect.push(links(vec![el("Item", vec![
+            el("MemberPath", vec![txt("PathType", "PATH_LOCAL"), txt("Path", "Visible")]),
+            el("BindingSetup", vec![txt("PathType", "PATH_LOCAL"), txt("Path", CELL_FOCUSED)]),
+        ])]));
+        "MENU_BACKGROUND_WITH_OUTLINE_NEUTRAL_ENABLED"
+    } else {
+        "MENU_BACKGROUND_NEUTRAL_ENABLED"
+    };
+    rect.extend([stretch_fill(), txt("Style", style), txt("Name", "RECT_Bg")]);
+    if mode == RowMode::Cells {
+        rect.push(boolean("Visible", false));
+    }
+    typed("Item", "UIRectangle", rect)
+}
+
+/// One focusable panel per slot. A panel lays out the key over its background
+/// without grid parameters. A grid without those parameters measured empty.
+/// Converter and Transition are the two reflected text fields of the row.
 fn key_cell(n: u8, mode: RowMode) -> Node {
     key_cell_with(n, mode, *SEL_TEST)
 }
@@ -767,7 +770,7 @@ fn key_cell_with(n: u8, mode: RowMode, sel_test: bool) -> Node {
             focusable(),
             selectable("remapSelectable", &format!("larp_keymap_cell_{n}"), HINT_REMAP, "rage__fwuiInputMessageAccept"),
             selectable("clearSelectable", &format!("larp_keymap_clear_{n}"), HINT_DELETE, "uiInputMessageDeleteInputMapping"),
-            styled_state(Some("backgroundBodyStyle"), "common_controls+list_item_background", "RECT_Bg"),
+            styled_state(Some("backgroundBodyStyle"), CELL_BACKGROUND, "RECT_Bg"),
             styled_state(None, "common_controls+list_item_text_body_conversion", "SP_Key.TXT_Key"),
         ]));
     }
@@ -800,107 +803,52 @@ fn key_cell_with(n: u8, mode: RowMode, sel_test: bool) -> Node {
             ],
         )
     };
-    // Stage 3 (the row focuses as a whole): the selected cell's focus box,
-    // shown when the row is focused (`PRE_Sel`: `Visible <- ^x6 ... focusable.
-    // Focused`, the title's own pattern: `RECT_Highlight_Stroke` of `000003`;
-    // two carets per widget level, 3 levels up to the row) and this cell is
-    // the selected one (`PRE_SelOn`: `Visible <- Value` == n, the title's
-    // `rage__fwuiBoolValueConversion` with an int target): the box and the
-    // key again on it, in the focused text colour (the root's styled state).
-    // This cell selected: `Visible <- Value` == n (`rage__fwuiBoolValueConversion`
-    // without `Operator`: equality, `0x100c420` case 0), `Value` being 0 on every
-    // row but the focused one (the layer writes it). No widget path to the row's
-    // focus (`^`: its count depends on the grid and the pile in between,
-    // `RE\ui\destaque-celula-pesquisa.md` §1). Hidden by default: a `Value` not
-    // read shows no box.
-    let highlight = typed(
-        "Item",
-        "rage__fwuiPanel",
-        vec![
-            fill(),
-            links(vec![el(
+    let mut children = vec![cell_background(mode), key_text("TXT_Key", "SP_Key")];
+    if mode == RowMode::RowData {
+        // Only stage 8 reads Value. Zero clears the old row. The selected
+        // text takes its contrast from the row's focused text conversion.
+        children.push(typed(
+            "Item",
+            "rage__fwuiPanel",
+            vec![
+                fill(),
+                links(vec![el(
+                    "Item",
+                    vec![
+                        el("MemberPath", vec![txt("PathType", "PATH_LOCAL"), txt("Path", "Visible")]),
+                        el("BindingSetup", vec![txt("Path", "Value")]),
+                        typed("Converter", "rage__fwuiBoolValueConversion", vec![typed("TargetValue", "rage__fwuiValueInt", vec![int("value", i64::from(n))])]),
+                        txt("LinkAttributes", "OPTIONAL_LINK"),
+                    ],
+                )]),
+                txt("Name", "PRE_SelOn"),
+                boolean("Visible", false),
+                el(
+                    "Children",
+                    vec![
+                        typed("Item", "UIRectangle", vec![fill(), stretch_fill(), txt("Style", "MENU_BACKGROUND_FOCUSED_ENABLED"), txt("Name", "RECT_Sel")]),
+                        key_text("TXT_KeySel", "SP_KeySel"),
+                    ],
+                ),
+            ],
+        ));
+        if sel_test {
+            // The measurement (`LARP_KEYMAP_ROW_SEL_TEST=1`): the row's `Value` as read
+            // by the binding, small at the cell's top left (`RawText <- Value` with no
+            // converter, as the title's slider `TXT_MeterLabel`, entry `000814`).
+            children.push(typed(
                 "Item",
+                "UIText",
                 vec![
-                    el("MemberPath", vec![txt("PathType", "PATH_LOCAL"), txt("Path", "Visible")]),
-                    el("BindingSetup", vec![txt("Path", "Value")]),
-                    typed("Converter", "rage__fwuiBoolValueConversion", vec![typed("TargetValue", "rage__fwuiValueInt", vec![int("value", i64::from(n))])]),
-                    txt("LinkAttributes", "OPTIONAL_LINK"),
+                    layout(vec![], "CONTENT_MODE_AUTO", "CONTENT_MODE_AUTO", "HALIGN_LEFT", "VALIGN_TOP"),
+                    links(vec![link("RawText", "Value")]),
+                    txt("Style", "MENU_TEXT_NEUTRAL_ENABLED"),
+                    txt("Name", "TXT_SelValue"),
                 ],
-            )]),
-            txt("Name", "PRE_SelOn"),
-            boolean("Visible", false),
-            el(
-                "Children",
-                vec![
-                    typed("Item", "UIRectangle", vec![fill(), stretch_fill(), txt("Style", "MENU_BACKGROUND_FOCUSED_ENABLED"), txt("Name", "RECT_Sel")]),
-                    key_text("TXT_KeySel", "SP_KeySel"),
-                ],
-            ),
-        ],
-    );
-    // The measurement (`LARP_KEYMAP_ROW_SEL_TEST=1`): the row's `Value` as read
-    // by the binding, small at the cell's top left (`RawText <- Value` with no
-    // converter, as the title's slider `TXT_MeterLabel`, entry `000814`).
-    let value_shown = typed(
-        "Item",
-        "UIText",
-        vec![
-            layout(vec![], "CONTENT_MODE_AUTO", "CONTENT_MODE_AUTO", "HALIGN_LEFT", "VALIGN_TOP"),
-            links(vec![link("RawText", "Value")]),
-            txt("Style", "MENU_TEXT_NEUTRAL_ENABLED"),
-            txt("Name", "TXT_SelValue"),
-        ],
-    );
-    c.push(el(
-        "Children",
-        vec![
-            typed(
-                "Item",
-                "UIRectangle",
-                vec![fill(), stretch_fill(), txt("Style", "MENU_BACKGROUND_NEUTRAL_ENABLED"), txt("Name", "RECT_Bg")],
-            ),
-            typed(
-                "Item",
-                "rage__fwuiStackPanel",
-                vec![
-                    layout(
-                        vec![real("topMargin", 16.0), real("bottomMargin", 16.0)],
-                        "CONTENT_MODE_AUTO",
-                        "CONTENT_MODE_AUTO",
-                        "HALIGN_CENTER",
-                        "VALIGN_CENTER",
-                    ),
-                    typed(
-                        "SpecializedLayoutParams",
-                        "rage__StackPanelParams",
-                        vec![real("padding", 8.0), txt("orientation", "PANEL_ORIENT_HORIZONTAL")],
-                    ),
-                    txt("Name", "SP_Key"),
-                    el(
-                        "Children",
-                        vec![
-                            typed(
-                                "Item",
-                                "UIText",
-                                vec![
-                                    layout(vec![], "CONTENT_MODE_AUTO", "CONTENT_MODE_AUTO", "HALIGN_CENTER", "VALIGN_CENTER"),
-                                    links(vec![link("Text", CELL_SOURCES[usize::from(n - 1)])]),
-                                    txt("Style", "MENU_TEXT_NEUTRAL_ENABLED"),
-                                    txt("Name", "TXT_Key"),
-                                    txt("HAlign", "CENTER"),
-                                    boolean("IsRichText", true),
-                                ],
-                            ),
-                        ],
-                    ),
-                ],
-            ),
-        ]
-        .into_iter()
-        .chain((mode == RowMode::RowData).then_some(highlight))
-        .chain((mode == RowMode::RowData && sel_test).then_some(value_shown))
-        .collect(),
-    ));
+            ));
+        }
+    }
+    c.push(el("Children", children));
     typed("Item", CELL_TYPE, c)
 }
 
@@ -1029,7 +977,7 @@ fn row_from(title: &Element, id: &str, mode: RowMode) -> Result<Element, String>
     Ok(ours)
 }
 
-/// `larp_keymap_row`: the cells take the focus (stage 4 on).
+/// `larp_keymap_row`: the cells take the focus (stages 4-7).
 fn patch_row(title: &Element) -> Result<Element, String> {
     row_from(title, PREFABS[P_ROW].id, RowMode::Cells)
 }
@@ -1165,6 +1113,104 @@ fn patch_screen(doc: &mut Element) -> usize {
     n
 }
 
+/// The audio HUD uses a fixed 64x64 icon *inside* an auto-sized horizontal
+/// stack. When both axes are RAW, the native UIIcon measure slot ignores
+/// the icon's desired size altogether. Only change its width policy, not
+/// its height, padding, labels, bindings, or the source document on disk.
+/// The submenu and movie inline copies; patching the small prefab alone
+/// does not reach them.
+const AUDIO_PROMPT_ID: &str = "hud_quick_select/controls/hud_quick_select_audio_prompt";
+const AUDIO_PANEL_ID: &str = "hud_quick_select/controls/subscreen_audio";
+const QUICK_MOVIE: &str = "MV_HudQuickSelect";
+const MOST_PROMPT_BYTES: usize = 0x20_0000;
+
+fn audio_prompt_head(head: &[u8]) -> bool {
+    head.starts_with(b"RBF0\xfb\xff\x01\x00\x00\x00")
+        && [AUDIO_PROMPT_ID, AUDIO_PANEL_ID, QUICK_MOVIE]
+            .iter()
+            .any(|s| head.windows(s.len()).any(|w| w == s.as_bytes()))
+}
+
+fn patch_audio_prompts(doc: &mut Element) -> usize {
+    fn text<'a>(e: &'a Element, key: &str) -> Option<&'a str> {
+        e.child(key)?.text_str()
+    }
+    fn fixed_64(e: &Element, key: &str) -> bool {
+        e.children.iter().any(|n| matches!(n, Node::Float(name, 64.0) if name == key))
+    }
+    fn patch_pair(panel: &mut Element) -> Option<()> {
+        if type_of(panel) != Some("rage__fwuiStackPanel")
+            || text(panel.child("SpecializedLayoutParams")?, "orientation") != Some("PANEL_ORIENT_HORIZONTAL")
+        {
+            return None;
+        }
+        let [Node::Element(icon), Node::Element(label)] = panel.child_mut("Children")?.children.as_mut_slice() else { return None };
+        if type_of(icon) != Some("UIIcon") || text(icon, "Name") != Some("ICN_Icon")
+            || type_of(label) != Some("UIText") || text(label, "Name") != Some("TXT_Label")
+        {
+            return None;
+        }
+        let layout = icon.child_mut("LayoutParams")?;
+        if !fixed_64(layout, "width") || !fixed_64(layout, "height")
+            || text(layout, "widthContentMode") != Some("CONTENT_MODE_RAW")
+            || text(layout, "heightContentMode") != Some("CONTENT_MODE_RAW")
+        {
+            return None;
+        }
+        *layout.child_mut("widthContentMode")? = Element::with_text("widthContentMode", "CONTENT_MODE_AUTO");
+        Some(())
+    }
+    fn walk(e: &mut Element) -> usize {
+        if patch_pair(e).is_some() {
+            return 1;
+        }
+        e.children.iter_mut().map(|c| match c {
+            Node::Element(child) => walk(child),
+            _ => 0,
+        }).sum()
+    }
+    let target = match doc.name.as_str() {
+        PREFAB_ROOT => text(doc, "Id") == Some(AUDIO_PROMPT_ID),
+        "rage__fwuiSubscreenPrefab" => text(doc, "Id") == Some(AUDIO_PANEL_ID),
+        "UIMovieView" => text(doc, "Name") == Some(QUICK_MOVIE),
+        _ => false,
+    };
+    if target { walk(doc) } else { 0 }
+}
+
+/// Return a validated, temporary copy only for the recognized audio
+/// prompt templates. Do not depend on the independent scrollbar option.
+/// # Safety
+/// The buffer is the parser's live input for this call.
+unsafe fn patched_audio_prompts(bytes: *const u8, len: usize) -> Option<Vec<u8>> {
+    if bytes.is_null() || !(0x40..MOST_PROMPT_BYTES).contains(&len) || !crate::keymapscreen::wide_caps_active() {
+        return None;
+    }
+    // The movie's Name is at byte 426 in this build. Reject all other
+    // loads before allocating a document-sized buffer.
+    let mut head = [0u8; 512];
+    let head = &mut head[..len.min(512)];
+    // SAFETY: bytes remains live through the original loader call.
+    if !unsafe { crate::memcheck::read_bytes(bytes as usize, head) } || !audio_prompt_head(head) {
+        return None;
+    }
+    let mut copy = vec![0u8; len];
+    // SAFETY: same buffer, whole document this time.
+    if !unsafe { crate::memcheck::read_bytes(bytes as usize, &mut copy) } {
+        return None;
+    }
+    let (root, count, out) = std::panic::catch_unwind(move || {
+        let mut doc = rbf0::decode(&copy).ok()?;
+        let count = patch_audio_prompts(&mut doc);
+        if count == 0 {
+            return None;
+        }
+        Some((doc.name.clone(), count, rbf0::encode(&doc)?))
+    }).ok().flatten()?;
+    tracing::info!(%root, count, bytes = len, "wide key caps: audio prompt icon width RAW -> AUTO");
+    Some(out)
+}
+
 /// The title's screen document `len` bytes at `bytes`, patched when it is
 /// the settings screen (`None`: leave it as it is).
 ///
@@ -1242,7 +1288,7 @@ unsafe extern "C" fn load_hook(options: *const LoadOptions, out: *mut usize, byt
     // The settings screen with the wheel's scroll (`LARP_KEYMAP_SCROLL=1`): our
     // copy, alive for the parser's call, in place of the title's bytes.
     // SAFETY: the title's own arguments of this call.
-    if let Some(patched) = unsafe { patched_screen(bytes, len) }
+    if let Some(patched) = unsafe { patched_screen(bytes, len).or_else(|| patched_audio_prompts(bytes, len)) }
         && let Ok(patched_len) = i32::try_from(patched.len())
     {
         // SAFETY: the detour stored the copy before the hook could be reached;
@@ -2033,9 +2079,9 @@ unsafe fn member_keys(ctx: usize) -> Option<[[u32; 2]; 5]> {
 
 /// A row's `Value` (+0x6c): the selected cell (1, 2) on the focused row, 0
 /// on every other (stage 8: `Value == n` lights cell n).
-const fn sel_value(index: u32, focused: Option<u32>, selected: usize) -> i32 {
+const fn sel_value(index: u32, focused: Option<(u32, usize)>) -> i32 {
     match focused {
-        Some(f) if f == index => selected as i32 + 1,
+        Some((f, selected)) if f == index && selected < 2 => selected as i32 + 1,
         _ => 0,
     }
 }
@@ -2112,8 +2158,8 @@ fn refresh_in_place() {
             }
             // `Value`: the selected cell on the focused row, 0 on the others (the
             // one that lost the focus is among the changed rows).
-            {
-                let sel = sel_value(index, crate::keymapscreen::focused_row(), crate::keymapscreen::selected_slot());
+            if row_data() {
+                let sel = sel_value(index, crate::keymapscreen::focused_cell());
                 let at = row + SEL_FIELD;
                 let before = peek::<i32>(at);
                 if before != Some(sel) {
@@ -2217,7 +2263,9 @@ unsafe fn step3_adopt(row: usize, index: u32) -> Result<(), RowError> {
         for (field, key) in CELL_FIELDS.into_iter().zip(keys) {
             ((row + field) as *mut u32).write(key);
         }
-        ((row + SEL_FIELD) as *mut i32).write(sel_value(index, crate::keymapscreen::focused_row(), crate::keymapscreen::selected_slot()));
+        if row_data() {
+            ((row + SEL_FIELD) as *mut i32).write(sel_value(index, crate::keymapscreen::focused_cell()));
+        }
         (row as *mut usize).write(copy);
         ROWS_BY_INDEX.lock().unwrap_or_else(|e| e.into_inner()).insert(index, row);
         Ok(())
@@ -2378,11 +2426,12 @@ unsafe fn event_hash(event: usize) -> Option<u32> {
 static EVENTS_SEEN: AtomicU64 = AtomicU64::new(0);
 
 fn step4_event(screen: usize, hash: u32) -> Result<bool, RowError> {
+    let focused = crate::keymapscreen::focused_cell();
     let (clear, slot) = match (EVENT_CELL.iter().position(|&h| h == hash), EVENT_CLEAR.iter().position(|&h| h == hash)) {
         (Some(s), _) => (false, s),
         (_, Some(s)) => (true, s),
-        _ if hash == EVENT_ROW_REMAP => (false, crate::keymapscreen::selected_slot()),
-        _ if hash == EVENT_ROW_CLEAR => (true, crate::keymapscreen::selected_slot()),
+        _ if hash == EVENT_ROW_REMAP => (false, focused.map_or(0, |(_, slot)| slot)),
+        _ if hash == EVENT_ROW_CLEAR => (true, focused.map_or(0, |(_, slot)| slot)),
         _ => return Ok(false),
     };
     let tracked = SCREEN.load(Ordering::Acquire);
@@ -2401,7 +2450,7 @@ fn step4_event(screen: usize, hash: u32) -> Result<bool, RowError> {
     if !crate::keymapscreen::page_shown() {
         return Ok(false);
     }
-    let Some(row) = crate::keymapscreen::focused_row() else {
+    let Some((row, _)) = focused else {
         return Err(RowError::new(
             4,
             format!("cell event {hash:#010x} without a focused row of ours (provider +0x1b70 at stage 4, the focused widget from 5: L4)"),
@@ -2721,10 +2770,15 @@ pub(crate) unsafe fn note_focus(leaf: usize) {
             return;
         }
         let read = cell_of(leaf, 5);
-        // The focused cell's list item (`crate::keymapscreen::sync_list_focus`).
-        if let Ok(Some(_)) = read {
-            FOCUS_ITEM.store(item_index_of(leaf).map_or(-1, i64::from), Ordering::Release);
+        if stage() >= 5 {
+            // Publish both coordinates before a click or key poll can use
+            // them. Only the screen update can supply a missing provider row.
+            let cell = read.as_ref().ok().copied().flatten();
+            crate::keymapscreen::note_native_focus(cell.and_then(|(row, slot)| Some((row?, slot))));
         }
+        // The focused cell's list item (`crate::keymapscreen::sync_list_focus`).
+        let item = if matches!(read, Ok(Some(_))) { item_index_of(leaf) } else { None };
+        FOCUS_ITEM.store(item.map_or(-1, i64::from), Ordering::Release);
         let mut f = FOCUS.lock().unwrap_or_else(|e| e.into_inner());
         f.looks += 1;
         f.leaf = leaf;
@@ -2741,8 +2795,10 @@ pub(crate) unsafe fn note_focus(leaf: usize) {
                 f.cell = None;
                 f.at = Some(Instant::now());
             }
-            // Cell-like but not readable as one: the last answer stays.
+            // A recycled cell must not keep the previous row actionable.
             Err(e) => {
+                f.cell = None;
+                f.at = None;
                 drop(f);
                 *FOCUS_ERROR.lock().unwrap_or_else(|e| e.into_inner()) = Some(e.reason);
             }
@@ -2784,6 +2840,18 @@ pub(crate) fn focus_width_since(since: Instant) -> Option<f32> {
         .unwrap_or_else(|e| e.into_inner())
         .filter(|&(_, at)| at > since + Duration::from_millis(300))
         .map(|(w, _)| w)
+}
+
+/// A rebuilt list gets new objects and binding paths even at the same
+/// indices. No focus or queued writes from the old list apply to them.
+pub(crate) fn begin_list() {
+    *FOCUS.lock().unwrap_or_else(|e| e.into_inner()) = NO_FOCUS;
+    FOCUS_ITEM.store(-1, Ordering::Release);
+    LIST_NAV.store(0, Ordering::Release);
+    ROWS_BY_INDEX.lock().unwrap_or_else(|e| e.into_inner()).clear();
+    PATHS.lock().unwrap_or_else(|e| e.into_inner()).clear();
+    DIRTY_ROWS.lock().unwrap_or_else(|e| e.into_inner()).clear();
+    TEXTS_DIRTY.store(false, Ordering::Release);
 }
 
 /// The focused cell read from the focused widget by the last look (the
@@ -3138,8 +3206,6 @@ pub(crate) fn on_page_open() {
     LOOKUPS_OURS.store(0, Ordering::Relaxed);
     PUBLISHES.store(0, Ordering::Relaxed);
     ROWS_ADOPTED.store(0, Ordering::Relaxed);
-    *FOCUS.lock().unwrap_or_else(|e| e.into_inner()) = NO_FOCUS;
-    FOCUS_ITEM.store(-1, Ordering::Release);
     *FOCUS_ERROR.lock().unwrap_or_else(|e| e.into_inner()) = None;
     if stage() >= 1 {
         parser_dump();
@@ -3617,6 +3683,69 @@ mod tests {
     }
 
     #[test]
+    fn cell_outline_is_bound_to_its_own_focus_and_painted_before_the_key() {
+        check_cell_outline(&rbf0::encode(&general_info()).unwrap());
+        if let Some(path) = std::env::var_os("LARP_TEST_GENERALINFO") {
+            check_cell_outline(&std::fs::read(path).expect("reads the local GeneralInfo"));
+        }
+    }
+
+    fn check_cell_outline(title: &[u8]) {
+        let bytes = built_from(title, prefab_for(7, true)).unwrap();
+        let row = rbf0::decode(&bytes).unwrap();
+        assert_eq!(rbf0::encode(&row).unwrap(), bytes);
+        let root = row.child("PrefabObject").unwrap();
+        let stack = named(root, "STACK_Cells").unwrap();
+        assert_eq!(behaviour_names(root), [ITEM_NAV]);
+        assert_eq!(behaviour_names(stack), ["rowNav"]);
+        for name in ["CELL_1", "CELL_2"] {
+            let cell = named(stack, name).unwrap();
+            let children = cell.child("Children").unwrap();
+            assert_eq!(children.children.len(), 2, "one background and one key");
+            assert_eq!(item_named(children, "RECT_Bg"), Some(0));
+            assert_eq!(item_named(children, "SP_Key"), Some(1));
+            let rect = named(children, "RECT_Bg").unwrap();
+            assert_eq!(type_of(rect), Some("UIRectangle"));
+            assert!(rect.children.contains(&Node::Bool("Visible".into(), false)));
+            assert_eq!(rect.child("Style").and_then(Element::text_str), Some("MENU_BACKGROUND_WITH_OUTLINE_NEUTRAL_ENABLED"));
+            assert_eq!(links_of(rect), [pair("Visible", "^.^.BehaviorSet.Behaviors.focusable.Focused")]);
+            let link = rect.child("BindingSet").unwrap().child("LinkRequests").unwrap().child("Item").unwrap();
+            for part in ["MemberPath", "BindingSetup"] {
+                assert_eq!(link.child(part).unwrap().child("PathType").and_then(Element::text_str), Some("PATH_LOCAL"));
+            }
+            let styles: Vec<_> = cell.child("BehaviorSet").unwrap().child("Behaviors").unwrap().children.iter()
+                .filter_map(|n| match n {
+                    Node::Element(b) if type_of(b) == Some("uiBehaviorStyledState") => Some((
+                        b.child("Context")?.child("Path")?.text_str()?,
+                        b.child("StyleConversion")?.child("SourceID")?.text_str()?,
+                    )),
+                    _ => None,
+                })
+                .collect();
+            assert_eq!(styles, [
+                ("RECT_Bg", "common_controls+list_item_background_with_outline"),
+                ("SP_Key.TXT_Key", "common_controls+list_item_text_body_conversion"),
+            ]);
+            assert!(named(cell, "PRE_SelOn").is_none());
+            assert!(named(cell, "TXT_KeySel").is_none());
+        }
+    }
+
+    #[test]
+    fn a_missing_value_column_returns_a_row_error_and_keeps_the_fallback() {
+        let mut title = general_info();
+        title.child_mut("PrefabObject").unwrap().child_mut("Children").unwrap().children.pop();
+        let bytes = rbf0::encode(&title).unwrap();
+        let error = built_from(&bytes, prefab_for(7, false)).unwrap_err();
+        assert!(error.reason.contains("TXT_Value"));
+        assert_eq!(fallback_stage(7, error.step, true), 0);
+        let fallback = fallback_stage(7, 5, true);
+        assert_eq!(fallback, 2);
+        assert_eq!(prefab_for(fallback, true), P_ROW_DESC);
+        assert!(!cells_focus_stage(fallback));
+    }
+
+    #[test]
     fn the_stage_3_row_focuses_as_a_whole() {
         let row = patch_row_visual(&general_info()).unwrap();
         assert_eq!(row.child("Id").and_then(Element::text_str), Some("larp/keymap/larp_keymap_row_sem_nav"));
@@ -3693,7 +3822,7 @@ mod tests {
             .collect();
         assert_eq!(states.len(), 2);
         assert!(states.iter().all(|s| s.child("Context").and_then(|c| c.child("Path")).and_then(Element::text_str).is_some_and(|p| p.ends_with("TXT_KeySel"))));
-        // Stage 4 on (the cells focus): no highlight of ours.
+        // Stages 4-7 use the native focusable, never the row data overlay.
         let full = patch_row(&general_info()).unwrap();
         assert!(named(&full, "PRE_Sel").is_none());
         assert_eq!(rbf0::decode(&rbf0::encode(&row).unwrap()).unwrap(), row);
@@ -3836,7 +3965,7 @@ mod tests {
     fn the_rows_built_from_the_titles_document_are_the_studys() {
         let raw = std::fs::read(std::env::var_os("LARP_TEST_GENERALINFO").expect("LARP_TEST_GENERALINFO")).expect("reads");
         let dir = std::path::PathBuf::from(std::env::var_os("LARP_TEST_ROW_PREFABS").expect("LARP_TEST_ROW_PREFABS"));
-        fn ours(e: &mut Element, lock: &Element, stage3: bool) {
+        fn ours(e: &mut Element, lock: &Element, cells_focus: bool) {
             if e.name == "HintText" && e.text_str() == Some("IB_SELECT") {
                 *e = Element::with_text("HintText", HINT_REMAP);
             }
@@ -3865,15 +3994,16 @@ mod tests {
                         *v = rbf0::Attribute::Str(CELL_TYPE.into());
                     }
                 }
-                if stage3 {
-                    let Node::Element(cell) = key_cell(if n == "CELL_2" { 2 } else { 1 }, RowMode::RowData) else { unreachable!() };
-                    let sel = named(&cell, "PRE_SelOn").unwrap().clone();
-                    e.child_mut("Children").unwrap().children.push(Node::Element(sel));
+                if cells_focus {
+                    let style = named_mut(e, "backgroundBodyStyle").unwrap().child_mut("StyleConversion").unwrap();
+                    *style.child_mut("SourceID").unwrap() = Element::with_text("SourceID", CELL_BACKGROUND);
+                    let Node::Element(bg) = cell_background(RowMode::Cells) else { unreachable!() };
+                    *named_mut(e, "RECT_Bg").unwrap() = bg;
                 }
             }
             for c in &mut e.children {
                 if let Node::Element(c) = c {
-                    ours(c, lock, stage3);
+                    ours(c, lock, cells_focus);
                 }
             }
         }
@@ -3887,7 +4017,7 @@ mod tests {
         for (i, file) in [(P_ROW_VISUAL, "etapa3_larp_keymap_row_sem_nav.#mt"), (P_ROW, "larp_keymap_row.#mt")] {
             let study = std::fs::read(dir.join(file)).unwrap_or_else(|e| panic!("{file}: {e}"));
             let mut want = rbf0::decode(&study).unwrap();
-            ours(&mut want, &lock, false);
+            ours(&mut want, &lock, i == P_ROW);
             if i == P_ROW_VISUAL {
                 *want.child_mut("PrefabObject").unwrap().child_mut("BehaviorSet").unwrap() = root_behaviours.clone();
             } else {
@@ -3918,6 +4048,36 @@ mod tests {
         let e = RowError::new(4, "no row");
         assert_eq!(e.to_string(), "step 4 (cell events (0x2350ba0)) failed: no row");
         assert_eq!(STEP_NAMES.len(), 9);
+    }
+
+    #[test]
+    fn only_fixed_audio_prompt_pairs_take_their_icons_natural_width() {
+        let pair = |name: &str| typed("Item", "rage__fwuiStackPanel", vec![
+            el("SpecializedLayoutParams", vec![txt("orientation", "PANEL_ORIENT_HORIZONTAL"), real("padding", 16.0)]),
+            el("Children", vec![
+                typed("Item", "UIIcon", vec![
+                    txt("Name", name),
+                    layout(vec![real("width", 64.0), real("height", 64.0)], "CONTENT_MODE_RAW", "CONTENT_MODE_RAW", "HALIGN_CENTER", "VALIGN_CENTER"),
+                ]),
+                typed("Item", "UIText", vec![txt("Name", "TXT_Label")]),
+            ]),
+        ]);
+        for (root, prop, id) in [(PREFAB_ROOT, "Id", AUDIO_PROMPT_ID), ("rage__fwuiSubscreenPrefab", "Id", AUDIO_PANEL_ID), ("UIMovieView", "Name", QUICK_MOVIE)] {
+            let mut doc = Element::with_children(root, vec![txt(prop, id), pair("ICN_Icon"), pair("ICON_LT_Prompt")]);
+            let mut unrelated = doc.clone();
+            *unrelated.child_mut(prop).unwrap() = Element::with_text(prop, "other");
+            assert_eq!(patch_audio_prompts(&mut unrelated), 0);
+            let bytes = rbf0::encode(&doc).unwrap();
+            assert!(audio_prompt_head(&bytes));
+            assert_eq!(patch_audio_prompts(&mut doc), 1);
+            let changed = rbf0::encode(&doc).unwrap();
+            assert_eq!(changed.len(), bytes.len() + 1);
+            assert_eq!(rbf0::decode(&changed).unwrap(), doc);
+            assert_eq!(patch_audio_prompts(&mut doc), 0);
+            let lp = doc.child("Item").unwrap().child("Children").unwrap().child("Item").unwrap().child("LayoutParams").unwrap();
+            assert_eq!(lp.child("widthContentMode").unwrap().text_str(), Some("CONTENT_MODE_AUTO"));
+            assert_eq!(lp.child("heightContentMode").unwrap().text_str(), Some("CONTENT_MODE_RAW"));
+        }
     }
 
     /// A screen laid out as the settings screen's list (`000141`): the
@@ -3977,10 +4137,11 @@ mod tests {
 
     #[test]
     fn value_is_the_selected_cell_on_the_focused_row_only() {
-        assert_eq!(sel_value(5, Some(5), 0), 1);
-        assert_eq!(sel_value(5, Some(5), 1), 2);
-        assert_eq!(sel_value(4, Some(5), 1), 0);
-        assert_eq!(sel_value(4, None, 0), 0);
+        assert_eq!(sel_value(5, Some((5, 0))), 1);
+        assert_eq!(sel_value(5, Some((5, 1))), 2);
+        assert_eq!(sel_value(4, Some((5, 1))), 0);
+        assert_eq!(sel_value(4, None), 0);
+        assert_eq!(sel_value(4, Some((4, 2))), 0);
     }
 
     #[test]

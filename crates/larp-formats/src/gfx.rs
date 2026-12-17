@@ -514,6 +514,18 @@ fn delta(from: Point, to: Point) -> Option<[i32; 2]> {
 /// starts, or a coordinate does not fit the record's fields.
 #[must_use]
 pub fn shape(id: u16, rgba: [u8; 4], contours: &[Contour]) -> Option<ShapeBody> {
+    shape_in_bounds(id, rgba, contours, None)
+}
+
+/// Declare a conservative outer rectangle in the DefineShape3 header.
+/// This rectangle is not rendered; only the supplied contours are filled.
+/// Reject a rectangle smaller than the actual outline.
+#[must_use]
+pub fn shape_with_declared_bounds(id: u16, rgba: [u8; 4], contours: &[Contour], low: Point, high: Point) -> Option<ShapeBody> {
+    shape_in_bounds(id, rgba, contours, Some([low.x, high.x, low.y, high.y]))
+}
+
+fn shape_in_bounds(id: u16, rgba: [u8; 4], contours: &[Contour], declared: Option<[i32; 4]>) -> Option<ShapeBody> {
     if !contours.iter().all(Contour::closed) {
         return None;
     }
@@ -524,6 +536,14 @@ pub fn shape(id: u16, rgba: [u8; 4], contours: &[Contour]) -> Option<ShapeBody> 
         points().map(|p| p.y).min().unwrap_or(0),
         points().map(|p| p.y).max().unwrap_or(0),
     ];
+    let bounds = if let Some(outer) = declared {
+        if outer[0] > bounds[0] || outer[1] < bounds[1] || outer[2] > bounds[2] || outer[3] < bounds[3] {
+            return None;
+        }
+        outer
+    } else {
+        bounds
+    };
     let mut bits = Bits {
         bytes: id.to_le_bytes().to_vec(),
         free: 0,
@@ -828,6 +848,21 @@ mod tests {
         assert_eq!(parsed.shape_look(8).unwrap().rgba, None);
         assert_eq!(parsed.shape_look(9).unwrap().rgba, Some([9, 8, 7, 6]));
         assert_eq!(parsed.shape_look(10), None);
+    }
+
+    #[test]
+    fn a_larger_declared_rectangle_emits_no_additional_styles_or_edges() {
+        let outline = lines(point(80, 80), &[point(2320, 80), point(2320, 1200), point(80, 1200), point(80, 80)]);
+        let contours = &[outline];
+        let colour = [255, 255, 255, 255];
+        let tight = shape(7, colour, contours).unwrap();
+        let expanded = super::shape_with_declared_bounds(7, colour, contours, point(0, 0), point(2720, 1280)).unwrap();
+        let offset = |body: &ShapeBody| 2 + (5 + 4 * usize::from(body.bytes()[2] >> 3)).div_ceil(8);
+        assert_eq!(&tight.bytes()[offset(&tight)..], &expanded.bytes()[offset(&expanded)..]);
+        let m = movie(&[long_tag(DEFINE_SHAPE_3, expanded.bytes()), tag(END, &[])]);
+        let look = Movie::parse(&m).unwrap().shape_look(7).unwrap();
+        assert_eq!((look.low, look.high), (point(0, 0), point(2720, 1280)));
+        assert!(super::shape_with_declared_bounds(7, colour, contours, point(0, 0), point(2300, 1280)).is_none());
     }
 
     #[test]

@@ -11,7 +11,7 @@
 use std::cell::OnceCell;
 use std::ffi::{CString, c_char, c_void};
 use std::mem::offset_of;
-use std::sync::atomic::{AtomicBool, AtomicU8, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU16, Ordering};
 use std::sync::{Mutex, MutexGuard, OnceLock, PoisonError};
 
 use larp_formats::gfx;
@@ -22,11 +22,12 @@ use super::{HookOffsets, Refusal, Style, font::Fonts};
 /// The size of the buffer a string's text is read into: text of 511 bytes
 /// and its NUL at most.
 const TEXT_BUFFER_BYTES: usize = 512;
-/// The largest movie copied: the icon movie is 28 KB (Series 1.0.2.1), and
-/// a larger one costs a copy and a parse on the loading thread for nothing.
-const LARGEST_MOVIE_BYTES: usize = 256 << 10;
-/// The most distinct icon movies redrawn in one run; the title has one.
-const MOST_DRAWN: usize = 8;
+/// The largest movie copied: the icon movie is 28 KB, and the UI movies
+/// holding `InputIconV2` (`generic`, `hud`, `map`) are 314 KB–825 KB;
+/// anything larger costs a copy and a parse on the loading thread for nothing.
+const LARGEST_MOVIE_BYTES: usize = 2 << 20;
+/// The most distinct movies redrawn in one run (icon movie + 3 UI movies).
+const MOST_DRAWN: usize = 16;
 /// The most places in the store remembered at once; the oldest go first.
 const MOST_STORED: usize = 64;
 /// A UI runtime string is a pointer to a block, with flags in these bits
@@ -92,6 +93,12 @@ static STYLE: OnceLock<Style> = OnceLock::new();
 /// Whether a movie has been answered with a copy yet, so that the first
 /// answer is logged.
 static SERVED: AtomicBool = AtomicBool::new(false);
+static PROBE_LINES: AtomicU16 = AtomicU16::new(0);
+
+fn prompt_probe_on() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| larp_core::switch::tri("LARP_PROMPT_PROBE").unwrap_or(false))
+}
 
 /// Warnings logged once each, however often their cause comes back.
 #[derive(Clone, Copy, Debug)]
@@ -117,6 +124,7 @@ fn warn_once(warning: Warning) {
 struct Drawn {
     original: Box<[u8]>,
     redrawn: &'static [u8],
+    assign_on_handover: bool,
 }
 
 /// Where the store keeps a movie we have a redrawn copy of.
@@ -305,20 +313,27 @@ unsafe fn copy_of(memory: &InMemory) -> Option<Box<[u8]>> {
     Some(copy.into_boxed_slice())
 }
 
+/// Whether adaptive rounded-rectangle hold rings should patch UI movies.
+fn rect_hold_ring_wanted(style: Style) -> bool {
+    let key_prompts = style == Style::KeyCaps || super::native_icons_wanted();
+    let force_round = larp_core::switch::tri("LARP_PROMPT_RING_ROUND").unwrap_or(false);
+    key_prompts && !force_round
+}
+
 /// The redrawn copy of `original`, drawn once for each distinct original.
-/// `None` when it is not the icon movie or cannot be drawn; an icon movie
-/// that cannot be drawn is remembered, and not tried again.
-fn redrawn(original: Box<[u8]>) -> Option<&'static [u8]> {
+/// `None` when it is neither the icon movie nor an `InputIconV2` UI movie, or
+/// cannot be drawn.
+fn redrawn(original: Box<[u8]>, tag: &str) -> Option<(&'static [u8], bool)> {
     let drawn_before = |kept: &Kept| {
         kept.drawn
             .iter()
             .find(|drawn| drawn.original == original)
-            .map(|drawn| drawn.redrawn)
+            .map(|drawn| (drawn.redrawn, drawn.assign_on_handover))
     };
     {
         let kept = kept();
-        if let Some(redrawn) = drawn_before(&kept) {
-            return Some(redrawn);
+        if let Some(found) = drawn_before(&kept) {
+            return Some(found);
         }
         if kept.refused.contains(&original) {
             return None;
@@ -357,11 +372,15 @@ fn redrawn(original: Box<[u8]>) -> Option<&'static [u8]> {
             };
             let drawn = drawn.into_boxed_slice();
             let mut kept = kept();
-            if let Some(redrawn) = drawn_before(&kept) {
-                return Some(redrawn);
+            if let Some(found) = drawn_before(&kept) {
+                return Some(found);
             }
             let redrawn: &'static [u8] = Box::leak(drawn);
-            kept.drawn.push(Drawn { original, redrawn });
+            kept.drawn.push(Drawn {
+                original,
+                redrawn,
+                assign_on_handover: false,
+            });
             drop(kept);
             match style {
                 Style::KeyCaps => tracing::info!(
@@ -377,9 +396,40 @@ fn redrawn(original: Box<[u8]>) -> Option<&'static [u8]> {
                     "prompts: the icon movie keeps the title's pad pictures"
                 ),
             }
-            return Some(redrawn);
+            return Some((redrawn, false));
         }
-        Err(Refusal::NotIconMovie) => return None,
+        Err(Refusal::NotIconMovie) => {
+            if !rect_hold_ring_wanted(style) {
+                return None;
+            }
+            match super::hold_ring::patch_movie(&original) {
+                Ok(Some(patched)) => {
+                    let patched = patched.into_boxed_slice();
+                    let mut kept = kept();
+                    if let Some(found) = drawn_before(&kept) {
+                        return Some(found);
+                    }
+                    let redrawn: &'static [u8] = Box::leak(patched);
+                    kept.drawn.push(Drawn {
+                        original,
+                        redrawn,
+                        assign_on_handover: true,
+                    });
+                    drop(kept);
+                    tracing::info!(
+                        bytes = redrawn.len(),
+                        tag,
+                        "prompts: adaptive rounded-rectangle hold ring injected into InputIconV2 UI movie"
+                    );
+                    return Some((redrawn, true));
+                }
+                Ok(None) => return None,
+                Err(why) => {
+                    tracing::warn!(why, tag, "prompts: hold-ring DoABC rewrite skipped");
+                    return None;
+                }
+            }
+        }
         Err(Refusal::Unreadable) => Warning::Unreadable,
         Err(Refusal::NothingDrawn) => Warning::NothingDrawn,
     };
@@ -392,18 +442,18 @@ fn redrawn(original: Box<[u8]>) -> Option<&'static [u8]> {
     None
 }
 
-/// Keeps a redrawn copy of the movie at `memory` when it is the icon movie,
-/// and forgets what the store kept under its tag before.
+/// Keeps a redrawn copy of the movie at `memory` when it is the icon movie
+/// or an `InputIconV2` UI movie, and forgets what the store kept under its tag before.
 ///
 /// # Safety
 ///
 /// `memory` names bytes the title holds readable for this call.
-unsafe fn keep(memory: &InMemory) {
+unsafe fn keep(title: &Title, out: *mut UiString, name: UiString, memory: &InMemory) {
     // SAFETY: forwarded from the caller.
-    let redrawn = unsafe { copy_of(memory) }.and_then(redrawn);
+    let result = unsafe { copy_of(memory) }.and_then(|copy| redrawn(copy, memory.tag));
     let mut kept = kept();
     kept.stored.retain(|stored| stored.tag != memory.tag);
-    let Some(redrawn) = redrawn else {
+    let Some((redrawn, assign_on_handover)) = result else {
         return;
     };
     if kept.stored.len() >= MOST_STORED {
@@ -415,6 +465,16 @@ unsafe fn keep(memory: &InMemory) {
         len: memory.len,
         redrawn,
     });
+    drop(kept);
+    if assign_on_handover {
+        // SAFETY: the name in the caller's record, owned by the caller.
+        let label = unsafe { UiText::read(name) };
+        let tag_label = label.as_ref().map(UiText::as_str).unwrap_or(memory.tag);
+        if let Some(text) = address_text(redrawn, tag_label) {
+            // SAFETY: the title's own string assignment on the answer string.
+            unsafe { (title.assign_string)(out, text.as_ptr()) };
+        }
+    }
 }
 
 /// The redrawn copy of the movie the store keeps at `memory`.
@@ -476,6 +536,32 @@ extern "system" fn movie_address(this: *mut c_void, out: *mut UiString, location
     // owns for this call.
     let (Location { kind, name }, answer) =
         unsafe { (location.read_unaligned(), out.read_unaligned()) };
+    if prompt_probe_on() {
+        let count = PROBE_LINES.fetch_add(1, Ordering::Relaxed);
+        if count < 256 {
+            // SAFETY: strings read out of caller's live record/answer for this call.
+            let name_txt = unsafe { UiText::read(name) };
+            let ans_txt = unsafe { UiText::read(answer) };
+            let head = Request::try_from(kind)
+                .ok()
+                .and_then(|_| ans_txt.as_ref())
+                .and_then(|s| InMemory::parse(s.as_str()))
+                .filter(|m| m.len >= gfx::HEADER_BYTES)
+                .map(|m| {
+                    // SAFETY: address & len validated by InMemory::parse on HandedOver / LoadedByAMovie.
+                    let hdr = unsafe { (m.address as *const [u8; gfx::HEADER_BYTES]).read_unaligned() };
+                    format!("{hdr:02x?}")
+                })
+                .unwrap_or_default();
+            tracing::info!(
+                kind,
+                name = name_txt.as_ref().map(UiText::as_str).unwrap_or("<empty>"),
+                answer = ans_txt.as_ref().map(UiText::as_str).unwrap_or("<empty>"),
+                head,
+                "prompts: movie_address probe"
+            );
+        }
+    }
     let Ok(request) = Request::try_from(kind) else {
         return;
     };
@@ -488,7 +574,7 @@ extern "system" fn movie_address(this: *mut c_void, out: *mut UiString, location
     };
     match request {
         // SAFETY: the store has just read the movie into the bytes it names.
-        Request::HandedOver => unsafe { keep(&memory) },
+        Request::HandedOver => unsafe { keep(title, out, name, &memory) },
         Request::LoadedByAMovie => serve(title, out, name, &memory),
     }
 }
@@ -696,5 +782,18 @@ mod tests {
         assert_eq!(ask(0, &name, &replaced), [""; 0]);
         assert_eq!(ask(3, &name, &one), [""; 0]);
         assert_eq!(ask(3, &name, &two), served);
+
+        // An InputIconV2 UI movie (e.g. `hud`) gets patched and assigned directly on handover,
+        // and continues returning the patched copy if loaded by name afterwards.
+        let hud_name = block(b"hud");
+        let ui_movie = crate::prompts::hold_ring::tests::input_icon_v2_movie();
+        let hud_entry = in_memory(&ui_movie, "tag-hud");
+        let handed = ask(0, &hud_name, &hud_entry);
+        assert_eq!(handed.len(), 1);
+        let ours_ui = InMemory::parse(&handed[0]).unwrap();
+        assert_eq!(ours_ui.tag, "darner:hud");
+        assert_ne!(ours_ui.address, ui_movie.as_ptr().addr());
+        assert!(ours_ui.len > ui_movie.len());
+        assert_eq!(ask(3, &hud_name, &hud_entry), handed);
     }
 }

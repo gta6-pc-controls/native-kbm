@@ -19,7 +19,9 @@
 
 use std::ops::Range;
 
-use larp_formats::gfx::{self, Contour};
+use larp_formats::gfx::{self, Contour, Point};
+#[cfg(test)]
+use larp_formats::gfx::Edge;
 
 /// Tag codes of the SWF tag stream.
 const END: u16 = 0;
@@ -40,12 +42,29 @@ const TEMPLATE_ICON: u32 = 30;
 /// matrix, nothing else.
 const PLACES_WITH_MATRIX: u8 = 0x06;
 
-/// One icon to add: its number, the cap (drawn white) and the label (drawn
-/// black), in twips of one icon cell.
+/// The cap (white) and label (black), in twips. Keep the wide key's
+/// declared bounds for consumers of the asset rectangle, without painting
+/// geometry in its empty margin. Layout advance is supplied separately.
 pub(crate) struct NewIcon {
     pub(crate) number: u32,
     pub(crate) cap: Vec<Contour>,
     pub(crate) label: Vec<Contour>,
+    pub(crate) bounds: Option<[i32; 4]>,
+}
+
+/// A rectangle `[x0, y0, x1, y1]` (twips) as one closed clockwise contour.
+#[cfg(test)]
+fn rectangle([x0, y0, x1, y1]: [i32; 4]) -> Contour {
+    let point = |x, y| Point { x, y };
+    Contour {
+        start: point(x0, y0),
+        edges: vec![
+            Edge::Line(point(x1, y0)),
+            Edge::Line(point(x1, y1)),
+            Edge::Line(point(x0, y1)),
+            Edge::Line(point(x0, y0)),
+        ],
+    }
 }
 
 struct Tag {
@@ -213,12 +232,18 @@ pub(crate) fn add_icons(movie: &[u8], icons: &[NewIcon]) -> Result<(Vec<u8>, Vec
             continue;
         }
         let (cap_id, label_id, sprite_id) = (take_id()?, take_id()?, take_id()?);
-        let cap = gfx::shape(cap_id, super::WHITE, &icon.cap).ok_or("a cap does not fit a shape")?;
+        let cap = match icon.bounds {
+            Some([x0, y0, x1, y1]) => gfx::shape_with_declared_bounds(
+                cap_id, super::WHITE, &icon.cap, Point { x: x0, y: y0 }, Point { x: x1, y: y1 },
+            ),
+            None => gfx::shape(cap_id, super::WHITE, &icon.cap),
+        }.ok_or("a cap does not fit a shape")?;
         let Some(label) = gfx::shape(label_id, super::BLACK, &icon.label) else {
             return Err("a label does not fit a shape");
         };
         let mut placements = Vec::new();
-        for (depth, id) in [(1u16, cap_id), (2, label_id)] {
+        let layers = [(1u16, cap_id), (2u16, label_id)];
+        for (depth, id) in layers {
             let mut place = vec![PLACES_WITH_MATRIX];
             place.extend(depth.to_le_bytes());
             place.extend(id.to_le_bytes());
@@ -928,7 +953,7 @@ mod tests {
     use larp_formats::gfx::{Contour, Edge, Movie, Point};
 
     use super::super::fixtures::{DEFINE_SHAPE_3, DEFINE_SPRITE, SYMBOL_CLASS, tag};
-    use super::{DO_ABC, NewIcon, abc, add_icons, tags};
+    use super::{DO_ABC, NewIcon, abc, add_icons, rectangle, tags};
 
     fn square() -> Vec<Contour> {
         let p = |x, y| Point { x, y };
@@ -984,7 +1009,7 @@ mod tests {
 
     #[test]
     fn each_icon_gets_a_sprite_an_export_a_class_entry_and_a_class() {
-        let icons = [0x11B, 0x200].map(|number| NewIcon { number, cap: square(), label: square() });
+        let icons = [0x11B, 0x200].map(|number| NewIcon { number, cap: square(), label: square(), bounds: None });
 
         let (out, added) = add_icons(&movie(BUTTON_30), &icons).unwrap();
 
@@ -1012,7 +1037,7 @@ mod tests {
 
     #[test]
     fn a_new_class_script_makes_and_sets_its_own_class() {
-        let icons = [NewIcon { number: 0x141, cap: square(), label: square() }];
+        let icons = [NewIcon { number: 0x141, cap: square(), label: square(), bounds: None }];
         let (out, _) = add_icons(&movie(BUTTON_30), &icons).unwrap();
         let code = code(&out);
         // The last body: newclass 2 (the new class), initproperty of the new name (4).
@@ -1022,9 +1047,38 @@ mod tests {
 
     #[test]
     fn a_movie_without_icon_30_gets_nothing() {
-        let icons = [NewIcon { number: 0x11B, cap: square(), label: square() }];
+        let icons = [NewIcon { number: 0x11B, cap: square(), label: square(), bounds: None }];
         let other = movie("platform_xbsx.input_icons.Main_Button_31");
         assert_eq!(add_icons(&other, &icons).err(), Some("the movie has no class for icon 30"));
         assert!(add_icons(b"GFX", &icons).is_err());
+    }
+
+    #[test]
+    fn a_wide_icon_keeps_bounds_and_layers_but_paints_only_its_cap() {
+        let icons = [NewIcon {
+            number: 0x120,
+            cap: vec![rectangle([80, 80, 2320, 1200])],
+            label: square(),
+            bounds: Some([0, 0, 2720, 1280]),
+        }];
+        let (out, added) = add_icons(&movie(BUTTON_30), &icons).unwrap();
+        assert_eq!(added, [0x120]);
+        let parsed = Movie::parse(&out).unwrap();
+        let sprites = parsed.sprites().unwrap();
+        assert_eq!(sprites.len(), 2);
+        // Only the cap and label layers; no transparent shape and no edge
+        // slivers. Neither the gap nor the bounding rectangle paints.
+        let depths: Vec<u16> = sprites[1].placements.iter().map(|p| p.depth.0).collect();
+        assert_eq!(depths, [1, 2]);
+        let look = parsed.shape_look(4).unwrap();
+        assert_eq!((look.low.x, look.low.y, look.high.x, look.high.y), (0, 0, 2720, 1280));
+        assert_eq!(look.rgba, Some(super::super::WHITE));
+        let shape = tags(&out, 13..out.len()).unwrap().into_iter()
+            .find(|tag| tag.code == DEFINE_SHAPE_3 && out[tag.body.start..tag.body.start + 2] == [4, 0]).unwrap();
+        let actual = &out[shape.body];
+        let reference = larp_formats::gfx::shape(4, super::super::WHITE, &icons[0].cap).unwrap();
+        let records = |body: &[u8]| 2 + (5 + 4 * usize::from(body[2] >> 3)).div_ceil(8);
+        assert_eq!(&actual[records(actual)..], &reference.bytes()[records(reference.bytes())..]);
+        assert_eq!(parsed.shape_counts().len(), 4);
     }
 }

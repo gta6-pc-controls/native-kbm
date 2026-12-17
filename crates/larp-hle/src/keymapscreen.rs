@@ -156,8 +156,11 @@
 //! notes the draws for `promptrelayout`. GPL-3.0, like the other input
 //! modules.
 
+mod promptgroup;
+
+use std::cell::{Cell, RefCell};
 use std::collections::HashMap;
-use std::sync::atomic::{AtomicBool, AtomicI64, AtomicU8, AtomicU32, AtomicU64, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU32, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, LazyLock, Mutex};
 use std::time::{Duration, Instant};
 
@@ -1080,6 +1083,12 @@ static MODE: LazyLock<Mode> = LazyLock::new(|| match std::env::var("LARP_KEYMAP_
 fn sub_switch(var: &str) -> bool {
     *MODE == Mode::On && std::env::var(var).map_or(true, |v| v.trim() != "0")
 }
+/// The loader may adapt icon columns only when keyboard artwork and
+/// this module's width measurement are both installed.
+pub(crate) fn wide_caps_active() -> bool {
+    ACTIVE.load(Ordering::Acquire) && *MODE == Mode::On && larp_game::prompts::native_requested()
+}
+
 static CELLS: LazyLock<bool> = LazyLock::new(|| sub_switch("LARP_KEYMAP_CELLS"));
 /// The page changes and clears keys (`LARP_KEYMAP_EDIT=0`: read-only).
 static EDIT: LazyLock<bool> = LazyLock::new(|| sub_switch("LARP_KEYMAP_EDIT"));
@@ -1290,6 +1299,8 @@ static ORIGINAL_RESTORE_STATE: AtomicUsize = AtomicUsize::new(0);
 static ORIGINAL_HOTKEY: AtomicUsize = AtomicUsize::new(0);
 static ORIGINAL_ICON_DRAW: AtomicUsize = AtomicUsize::new(0);
 static ORIGINAL_ICON_NUMBER: AtomicUsize = AtomicUsize::new(0);
+static ORIGINAL_UI_ICON_MEASURE: AtomicUsize = AtomicUsize::new(0);
+static ORIGINAL_TOKEN_ICONS: AtomicUsize = AtomicUsize::new(0);
 /// `0x27f6c70(n)`: the icon numbers an inline `~INPUT_<n>~` token may name
 /// (`n - 4 < 0x24`: the pad's icons 4..0x27); its one caller is the token's
 /// icon lookup `0x1d87150`. Detoured: the native key icons the icon movie
@@ -1307,6 +1318,26 @@ const ICON_DRAW_CODE: [u8; 0x13] = [
     0x41, 0x57, 0x41, 0x56, 0x41, 0x55, 0x41, 0x54, 0x56, 0x57, 0x55, 0x53, 0x48, 0x81, 0xec, 0xe8,
     0x00, 0x00, 0x00,
 ];
+/// `0x1be4230(prompt_obj, string, &w, &h, &g5, &g6, pad_x, pad_y) -> ok`: the measurement
+/// source of a prompt icon element (the one caller of the resolver below;
+/// called by `0x1be3bb0` (`UIIcon` native size, whose result feeds the
+/// layout measure `0x5c9b9b0` vtable `+0x130` and the draw `0x58c9570`)).
+/// It writes the design width `N * 64 + (N - 1) * (g5 + 8)` and height 64
+/// into `&w`/`&h` from the icon count alone, whatever the icons' art
+/// widths are. Detoured: the wide key caps' art widths replace their 64 px
+/// cells in that same sum, so measure, parent layout, text rect and draw
+/// all read one width.
+const UI_ICON_MEASURE: usize = 0x01be_4230;
+const UI_ICON_MEASURE_PROLOGUE: [u8; 6] = [0x41, 0x57, 0x41, 0x56, 0x41, 0x55];
+/// `0x1d87150(this, name, len, list, a5..a9)`: the prompt token's icons
+/// (vtable `0x62f3370` slot 0): fills `list` (`i32` icons at `+0`, count at
+/// `+0x18`). Called by `0x1be4230` to measure a prompt string (into its own
+/// stack list, zeroed before the call) and by the rich-text converter for
+/// inline tokens. Detoured to note the list it filled; the prompt text log
+/// (`crate::prompttext`) may have detoured it first, and its hook hands the
+/// list here too (`note_resolved_list`).
+const TOKEN_ICONS: usize = 0x01d8_7150;
+const TOKEN_ICONS_PROLOGUE: [u8; 5] = [0x41, 0x56, 0x56, 0x57, 0x53];
 /// The screen's `restoreDefaultsHotkey` behaviour, seen by the hotkey
 /// handler (0: not seen since the tab was shown).
 static RESTORE_BEHAVIOUR: AtomicUsize = AtomicUsize::new(0);
@@ -1324,7 +1355,61 @@ static WARNING_OURS: AtomicBool = AtomicBool::new(false);
 /// Our tab is the one shown, and the action (or [`RESTORE_ROW`]) of the
 /// focused row (-1: none of ours).
 static TAB_SHOWN: AtomicBool = AtomicBool::new(false);
-static FOCUSED: AtomicI64 = AtomicI64::new(NONE);
+/// The input poll and UI callbacks must see the row and slot from the same
+/// observation. Never hold this lock across a title call or text refresh.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct Selection {
+    row: i64,
+    slot: usize,
+}
+
+impl Selection {
+    const EMPTY: Self = Self { row: NONE, slot: 0 };
+
+    fn cell(self) -> Option<(u32, usize)> {
+        let row = u32::try_from(self.row).ok()?;
+        (row != RESTORE_ROW && self.slot < 2).then_some((row, self.slot))
+    }
+
+    fn from_widget(cell: Option<(u32, usize)>) -> Self {
+        match cell {
+            Some((row, slot)) if slot < 2 && row != RESTORE_ROW => Self { row: i64::from(row), slot },
+            _ => Self::EMPTY,
+        }
+    }
+
+    fn set_slot(&mut self, slot: usize) -> bool {
+        if slot >= 2 || self.slot == slot || self.cell().is_none() {
+            return false;
+        }
+        self.slot = slot;
+        true
+    }
+}
+
+static FOCUSED: Mutex<Selection> = Mutex::new(Selection::EMPTY);
+
+fn selection() -> Selection {
+    *FOCUSED.lock().unwrap_or_else(|e| e.into_inner())
+}
+
+pub(crate) fn focused_cell() -> Option<(u32, usize)> {
+    selection().cell()
+}
+
+/// The navigation callback can run before the provider's next frame, in
+/// particular when a click immediately follows a hover.
+pub(crate) fn note_native_focus(cell: Option<(u32, usize)>) {
+    *FOCUSED.lock().unwrap_or_else(|e| e.into_inner()) = Selection::from_widget(cell);
+}
+
+fn reset_selection() {
+    note_native_focus(None);
+    *LAST_FOCUSED.lock().unwrap_or_else(|e| e.into_inner()) = Selection::EMPTY;
+    PENDING_SLOT.store(0, Ordering::Release);
+    *PENDING_CLICK.lock().unwrap_or_else(|e| e.into_inner()) = None;
+}
+
 /// No row of ours is focused.
 const NONE: i64 = -1;
 /// The tab is to be rebuilt by the screen's next update.
@@ -1774,6 +1859,7 @@ unsafe extern "C" fn fill_cell_hook(model: usize, context: usize, pad: u32, cell
             *slot = peek::<u64>(cell + CELL_ENTRIES + i * 8).unwrap_or(0);
         }
         if count == 0 || count > CELL_MAX {
+            CELLS_NOW.lock().unwrap_or_else(|e| e.into_inner())[offset / CELL_SIZE] = None;
             return r;
         }
         let group = context_group(preview);
@@ -1991,6 +2077,406 @@ fn list_icons(list: &[u8; ICON_LIST_SIZE]) -> Vec<u32> {
         .collect()
 }
 
+/// The size table of an icon draw (`0x2a52d80` arg 10): the entry count at
+/// `+0x30`, then one `(width, height)` pair of `f32` (8 bytes) per icon of
+/// the list from `+0`. The title writes `64.0, 64.0` for every icon.
+const SIZE_TABLE_COUNT: usize = 0x30;
+
+/// Writes the wide key caps' art widths (`larp_game::prompts::wide_icon_width`:
+/// 136 or 96 px, the cap's cell with the 16 px gap after the cap) into the
+/// size table the title's icon draw just filled with 64 px cells, so the
+/// layouts that read it (`UIIcon` `0x1458c9570`, `UIText` `0x1422b908a`)
+/// give the cap its art's width and leave the gap after it. The gap is part
+/// of the art (empty space on its right), so the layout does not stretch
+/// the cap and the next glyph does not sit on its edge. The height stays
+/// the 64 px cell's: the cap is centred in it.
+///
+/// # Safety
+/// `list` and `table` are the draw's own arguments (the icon list and its
+/// size table) or null, alive for the call; read through `crate::memcheck`.
+unsafe fn widen_icon_sizes(list: usize, table: usize) {
+    if list == 0 {
+        return;
+    }
+    if table == 0 {
+        // SAFETY: the draw's own list, alive for this call.
+        let count = unsafe { peek::<u32>(list + ICON_LIST_COUNT) }.unwrap_or(0);
+        let count = usize::try_from(count).unwrap_or(usize::MAX).min(ICON_LIST_MOST);
+        // SAFETY: the list's own icon slots (checked count), alive for this call.
+        let numbers: Vec<u32> = (0..count).filter_map(|i| unsafe { peek::<u32>(list + i * 4) }).collect();
+        if numbers.iter().any(|&n| larp_game::prompts::wide_icon_width(n).is_some())
+            && WIDE_SKIPS.fetch_add(1, Ordering::Relaxed) < 24
+        {
+            let numbers = numbers.iter().map(|n| format!("{n:#x}")).collect::<Vec<_>>().join(",");
+            tracing::info!(icons = %numbers, count, "keymap screen: wide key caps: not widened (the icon draw has no size table)");
+        }
+        return;
+    }
+    // SAFETY: the draw's own arguments, alive for this call.
+    let (count, entries) = unsafe {
+        (
+            peek::<u32>(list + ICON_LIST_COUNT).unwrap_or(0),
+            peek::<u32>(table + SIZE_TABLE_COUNT).unwrap_or(0),
+        )
+    };
+    let count = usize::try_from(count).unwrap_or(usize::MAX).min(ICON_LIST_MOST);
+    let entries = usize::try_from(entries).unwrap_or(usize::MAX).min(ICON_LIST_MOST);
+    // The table gets one entry per icon actually made, in the list's order:
+    // with an icon missing from the movie the entries no longer line up with
+    // the list, so nothing is widened then.
+    if count == 0 || entries != count {
+        if count != 0 {
+            // SAFETY: the list's own icon slots (checked count), alive for this call.
+            let numbers: Vec<u32> = (0..count).filter_map(|i| unsafe { peek::<u32>(list + i * 4) }).collect();
+            if numbers.iter().any(|&n| larp_game::prompts::wide_icon_width(n).is_some())
+                && WIDE_SKIPS.fetch_add(1, Ordering::Relaxed) < 24
+            {
+                let numbers = numbers.iter().map(|n| format!("{n:#x}")).collect::<Vec<_>>().join(",");
+                tracing::info!(icons = %numbers, count, entries, "keymap screen: wide key caps: not widened (the size table's entries do not match the icon list)");
+            }
+        }
+        return;
+    }
+    let mut widened: Vec<(u32, f32)> = Vec::new();
+    for index in 0..count {
+        // SAFETY: the list's own icon slot (checked count), alive for this call.
+        let Some(number) = (unsafe { peek::<u32>(list + index * 4) }) else { break };
+        let Some(width) = larp_game::prompts::wide_icon_width(number) else { continue };
+        // SAFETY: the table's own entry (checked count), alive for this call.
+        if !unsafe { crate::memcheck::write::<f32>(table + index * 8, width) } {
+            break;
+        }
+        widened.push((number, width));
+    }
+    if !widened.is_empty() && WIDE_LINES.fetch_add(1, Ordering::Relaxed) < 80 {
+        let list = widened.iter().map(|(n, w)| format!("{n:#x}={w}")).collect::<Vec<_>>().join(",");
+        tracing::info!(icons = %list, count, entries, "keymap screen: wide key caps: size table widened (art width)");
+    }
+}
+
+static WIDE_LINES: AtomicU64 = AtomicU64::new(0);
+static WIDE_SKIPS: AtomicU64 = AtomicU64::new(0);
+
+/// The title's 64 px cell: what the measurement source counts per icon that
+/// is not a wide key cap.
+const UI_ICON_STOCK_CELL: i32 = 64;
+/// The gap the title's width sum puts between icons besides the first gutter
+/// (`0x1be4230`: `(N - 1) * (g5 + 8)`).
+const UI_ICON_GUTTER_BASE: i32 = 8;
+
+// The UIIcon caller passes two independent bytes in stack slots 7 and 8.
+// Dropping them made horizontal/vertical padding depend on unrelated stack data.
+type UiIconMeasureFn = unsafe extern "C" fn(usize, usize, usize, usize, usize, usize, u8, u8) -> u8;
+type NineFn = unsafe extern "C" fn(usize, usize, usize, usize, usize, usize, usize, usize, usize) -> u64;
+
+/// One resolution, local to the enclosing icon measurement. Rich-text
+/// conversions outside it must not supply a stale list to the next icon.
+#[derive(Clone, Copy, Default, Debug, PartialEq, Eq)]
+struct ResolvedIcons {
+    count: usize,
+    icons: [u32; ICON_LIST_MOST],
+}
+
+thread_local! {
+    static MEASURING: Cell<Option<ResolvedIcons>> = const { Cell::new(None) };
+    static MEASURE_WIDENED: Cell<Option<bool>> = const { Cell::new(None) };
+}
+
+fn scoped_measure<T, R>(slot: &'static std::thread::LocalKey<Cell<Option<T>>>, initial: T, run: impl FnOnce() -> R) -> (R, T)
+where
+    T: Copy,
+{
+    let outer = slot.replace(Some(initial));
+    let result = run();
+    (result, slot.replace(outer).unwrap_or(initial))
+}
+
+/// # Safety
+/// `list` belongs to the current resolver call on the UI thread. Copy only
+/// the count and populated icon numbers; do not retain its address.
+pub(crate) unsafe fn note_resolved_list(list: usize) {
+    if MEASURING.get().is_none() {
+        return;
+    }
+    let mut result = ResolvedIcons::default();
+    MEASURING.set(Some(result));
+    if list == 0 {
+        return;
+    }
+    // SAFETY: count and fixed slots in this call's list, checked by memcheck.
+    unsafe {
+        let Some(count) = peek::<u32>(list + ICON_LIST_COUNT) else { return };
+        result.count = count as usize;
+        if result.count > ICON_LIST_MOST {
+            return;
+        }
+        for (i, icon) in result.icons[..result.count].iter_mut().enumerate() {
+            let Some(value) = peek::<u32>(list + i * 4) else { return };
+            *icon = value;
+        }
+    }
+    MEASURING.set(Some(result));
+}
+
+impl CellInfo {
+    fn selected(self, current: usize) -> Option<u32> {
+        self.icons.get(current).copied().flatten().or(self.icons[0])
+    }
+}
+
+/// Keep "not a Controls cell" distinct from "a cell without a key".
+/// Both the measurement and the draw resolve the same live preview row.
+enum PreviewIcon {
+    Unchanged,
+    Replace(Option<u32>),
+}
+
+fn preview_icon(icons: &[u32]) -> PreviewIcon {
+    let &[pad] = icons else { return PreviewIcon::Unchanged };
+    let Some(index) = CELL_ICONS.iter().position(|&n| n == pad) else { return PreviewIcon::Unchanged };
+    if !k3_live() || !controls_shown() || !key_icons_on() {
+        return PreviewIcon::Unchanged;
+    }
+    let Some(info) = CELLS_NOW.lock().unwrap_or_else(|e| e.into_inner())[index] else { return PreviewIcon::Unchanged };
+    // SAFETY: UI callback while the Controls preview is current. This is
+    // the same live entry index used by the icon draw.
+    let Some(current) = (unsafe { peek::<u32>(info.cell + CELL_CURRENT) }) else { return PreviewIcon::Unchanged };
+    PreviewIcon::Replace(info.selected(current as usize))
+}
+
+/// The design width `0x1be4230` gives a prompt of `icons` when the wide key
+/// caps count with their art widths (136 or 96 px, the cap's cell with the
+/// 16 px gap after it) instead of the title's 64 px cells:
+/// `sum(widths) + (N - 1) * (gutter_first + 8)`. `None` when no icon is a
+/// wide cap (the title's own sum stands) or the list is empty.
+fn widened_icon_measure(icons: &[u32], gutter_first: i32) -> Option<i32> {
+    if icons.is_empty() || icons.len() > ICON_LIST_MOST {
+        return None;
+    }
+    let mut wide = false;
+    let mut sum = 0i32;
+    for &number in icons {
+        match larp_game::prompts::wide_icon_width(number) {
+            Some(width) => {
+                wide = true;
+                sum += width as i32;
+            }
+            None => sum += UI_ICON_STOCK_CELL,
+        }
+    }
+    if !wide {
+        return None;
+    }
+    let n = icons.len() as i32;
+    let gap = gutter_first.checked_add(UI_ICON_GUTTER_BASE)?;
+    sum.checked_add((n - 1).checked_mul(gap)?)
+}
+
+/// In place of `0x1be4230`: the title's measurement, then the same sum with
+/// the wide key caps' art widths when the resolver's list (noted during
+/// this call) holds one. `w`/`h`/gutters are the title's own output
+/// pointers; the title's `ok` byte is returned unchanged.
+#[allow(clippy::too_many_arguments)]
+unsafe extern "C" fn ui_icon_measure_hook(
+    a1: usize,
+    a2: usize,
+    w: usize,
+    h: usize,
+    g5: usize,
+    g6: usize,
+    pad_x: u8,
+    pad_y: u8,
+) -> u8 {
+    let original = ORIGINAL_UI_ICON_MEASURE.load(Ordering::Acquire);
+    let (r, mut resolved) = scoped_measure(&MEASURING, ResolvedIcons::default(), || {
+        // SAFETY: exactly the eight arguments passed by the native caller.
+        unsafe { std::mem::transmute::<usize, UiIconMeasureFn>(original)(a1, a2, w, h, g5, g6, pad_x, pad_y) }
+    });
+    if r == 0 || w == 0 || g5 == 0 || resolved.count == 0 || !wide_caps_active() {
+        return r;
+    }
+    let count = resolved.count;
+    let icons = &mut resolved.icons[..count];
+    let preview = preview_icon(icons);
+    if let PreviewIcon::Replace(Some(key)) = preview {
+        icons[0] = key;
+    }
+    // SAFETY: `g5` is the title's own gutter output (written by the call above).
+    let gutter_first = unsafe { peek::<i32>(g5) }.unwrap_or(0);
+    if !matches!(gutter_first, 0 | 24) {
+        return r;
+    }
+    let Some(widened) = widened_icon_measure(icons, gutter_first) else { return r };
+    // SAFETY: `w` is the title's own width output (written by the call above).
+    let Some(stock) = (unsafe { peek::<i32>(w) }) else { return r };
+    let n = count as i32;
+    if stock != n * UI_ICON_STOCK_CELL + (n - 1) * (gutter_first + UI_ICON_GUTTER_BASE) || widened == stock {
+        return r;
+    }
+    // SAFETY: as above; the same width slot `0x1be4230` writes (`mov [r8], ecx`).
+    if unsafe { crate::memcheck::write::<i32>(w, widened) } {
+        if MEASURE_WIDENED.get().is_some() {
+            MEASURE_WIDENED.set(Some(true));
+        }
+        if WIDE_MEASURE_LINES.fetch_add(1, Ordering::Relaxed) < 40 {
+            let list = icons[..count].iter().map(|n| format!("{n:#x}")).collect::<Vec<_>>().join(",");
+            tracing::info!(
+                icons = %list,
+                count,
+                gutter = gutter_first,
+                pad_x,
+                pad_y,
+                preview = matches!(preview, PreviewIcon::Replace(_)),
+                stock_w = stock,
+                widened_w = widened,
+                "keymap screen: wide key caps: prompt icon measure widened (art widths in the measurement source 0x1be4230)"
+            );
+        }
+    }
+    r
+}
+
+static WIDE_MEASURE_LINES: AtomicU64 = AtomicU64::new(0);
+
+/// In place of `0x1d87150`: the title's, then the list it filled is noted
+/// for `ui_icon_measure_hook`. (When `crate::prompttext` owns this detour
+/// its hook does the same.)
+#[allow(clippy::too_many_arguments)]
+unsafe extern "C" fn token_icons_hook(
+    this: usize,
+    name: usize,
+    len: usize,
+    list: usize,
+    a5: usize,
+    a6: usize,
+    a7: usize,
+    a8: usize,
+    a9: usize,
+) -> u64 {
+    let original = ORIGINAL_TOKEN_ICONS.load(Ordering::Acquire);
+    // SAFETY: the detour stored the copy before the hook could be reached; the title's arguments, all nine forwarded.
+    let r = unsafe {
+        std::mem::transmute::<usize, NineFn>(original)(this, name, len, list, a5, a6, a7, a8, a9)
+    };
+    // SAFETY: `list` is this call's list (title stack), alive for the call.
+    unsafe { note_resolved_list(list) };
+    r
+}
+
+/// `0x1be3bb0(ui_icon) -> changed`: `UIIcon` native size: calls the
+/// measurement source `0x1be4230` (through `0x1d87150`) and writes
+/// `+0x244..+0x258`. Detoured only to invalidate the element's layout when
+/// the measurement was widened here and the cached size changed: the title
+/// updates `+0x24c` without telling the parent, so the parent's arranged
+/// rect (`[+0x118]`/`[+0x120]`, what the text is drawn from) would keep the
+/// stock width.
+const UI_ICON_SIZE: usize = 0x01be_3bb0;
+const UI_ICON_SIZE_PROLOGUE: [u8; 6] = [0x41, 0x57, 0x41, 0x56, 0x41, 0x54];
+static ORIGINAL_UI_ICON_SIZE: AtomicUsize = AtomicUsize::new(0);
+type UiIconSizeFn = unsafe extern "C" fn(usize) -> u8;
+/// Element layout invalidation helpers (`0x7bcf10` uses the same pair).
+const INVALIDATE_MEASURE: usize = 0x0066_a450;
+const INVALIDATE_ARRANGE: usize = 0x0066_a390;
+const INVALIDATE_PARENT: usize = 0x0066_a3e0;
+type InvalidateSelfFn = unsafe extern "C" fn(usize);
+type InvalidateParentFn = unsafe extern "C" fn(usize, usize);
+
+/// A change back to a normal icon needs the same one-shot layout update
+/// as a change to a wide one. The existing draw table is still the previous
+/// draw's at this point, before 0x58c9570 asks for the new objects.
+unsafe fn previous_draw_wide(ui_icon: usize) -> bool {
+    // SAFETY: the live UIIcon owns the table and up to six entries.
+    unsafe {
+        let Some(count) = peek::<u32>(ui_icon + 0x200) else { return false };
+        (1..=ICON_LIST_MOST as u32).contains(&count)
+            && (0..count as usize).any(|i| matches!(peek::<f32>(ui_icon + 0x1d0 + 8 * i), Some(96.0 | 136.0)))
+    }
+}
+
+unsafe extern "C" fn ui_icon_size_hook(ui_icon: usize) -> u8 {
+    let original = ORIGINAL_UI_ICON_SIZE.load(Ordering::Acquire);
+    let (changed, widened) = scoped_measure(&MEASURE_WIDENED, false, || {
+        // SAFETY: the title's own UIIcon size with its this pointer.
+        unsafe { std::mem::transmute::<usize, UiIconSizeFn>(original)(ui_icon) }
+    });
+    if changed != 0 && ui_icon != 0 && *MODE == Mode::On
+        // SAFETY: still in this icon's size callback.
+        && (widened || unsafe { previous_draw_wide(ui_icon) })
+    {
+        let b = base();
+        if b != 0 {
+            // SAFETY: UI thread; the same invalidation helpers the title's
+            // `0x7bcf10` calls when a child's desired size changes.
+            unsafe {
+                std::mem::transmute::<usize, InvalidateSelfFn>(b + INVALIDATE_MEASURE)(ui_icon);
+                std::mem::transmute::<usize, InvalidateSelfFn>(b + INVALIDATE_ARRANGE)(ui_icon);
+                if let Some(parent) = peek::<usize>(ui_icon + 0x70)
+                    && parent != 0
+                {
+                    std::mem::transmute::<usize, InvalidateParentFn>(b + INVALIDATE_PARENT)(parent, ui_icon);
+                }
+            }
+        }
+    }
+    changed
+}
+
+// The existing layout callback already identifies the UIIcon and runs
+// after its draw. No need to detour the global transform functions (they
+// run for unrelated classes too). Report the actual allocated slot, not
+// the neighbouring label's glyph origin.
+const UI_ICON_VTABLE: usize = 0x0619_d8f0;
+static WIDE_LAYOUT_LINES: AtomicU64 = AtomicU64::new(0);
+thread_local! {
+    static WIDE_LAYOUT_SEEN: RefCell<[(usize, usize, u32, u32); 32]> = const { RefCell::new([(0, 0, 0, 0); 32]) };
+    static WIDE_LAYOUT_NEXT: Cell<usize> = const { Cell::new(0) };
+}
+
+/// # Safety
+/// Called by promptrelayout on the UI thread while this element is alive.
+pub(crate) unsafe fn note_wide_layout(element: usize, vtable: usize, flags: u32) {
+    // SAFETY: actual live UI callback, after the title has updated the element.
+    unsafe { promptgroup::update(element, vtable, flags) };
+    if vtable != base() + UI_ICON_VTABLE || element == 0 || flags & 0x616 == 0 {
+        return;
+    }
+    // SAFETY: still the current live UIIcon in the native callback.
+    if WIDE_LAYOUT_LINES.load(Ordering::Relaxed) >= 96 {
+        return;
+    }
+    // SAFETY: class checked above; the UIIcon owns these fields and its
+    // token is alive during the layout callback. Nothing is retained.
+    unsafe {
+        let Some(w) = peek::<f32>(element + 0x1d0) else { return };
+        if !matches!(w, 96.0 | 136.0) || peek::<u32>(element + 0x200) != Some(1) {
+            return;
+        }
+        let Some(token_at) = peek::<usize>(element + 0x160).filter(|&p| p != 0) else { return };
+        let f = |off| peek::<f32>(element + off).unwrap_or(0.0);
+        let state = (element, token_at, f(0x24c).to_bits(), f(0x118).to_bits());
+        let fresh = WIDE_LAYOUT_SEEN.with(|seen| {
+            let mut seen = seen.borrow_mut();
+            if seen.contains(&state) {
+                return false;
+            }
+            let index = WIDE_LAYOUT_NEXT.get();
+            seen[index] = state;
+            WIDE_LAYOUT_NEXT.set((index + 1) % seen.len());
+            true
+        });
+        if fresh && WIDE_LAYOUT_LINES.fetch_add(1, Ordering::Relaxed) < 96 {
+            let Some(token) = peek_c_string(token_at) else { return };
+            tracing::info!(
+                prompt = %token, art = w, desired = f(0x24c), pad = f(0x254),
+                width_mode = ?peek::<u32>(element + 0x58),
+                native_desired = f(0x98), slot = f(0x118), x = f(0x120), y = f(0x124),
+                frame = larp_gpu::frame::current(),
+                "wide key caps: UIIcon allocation"
+            );
+        }
+    }
+}
+
 /// `list`'s icons through `ring` (a native key cap to its round variant):
 /// whether one changed. The count and the rest of the list are kept.
 /// The key icon a Controls tab cell gets in place of its pad icon: its
@@ -2011,11 +2497,12 @@ fn ring_list(list: &mut [u8; ICON_LIST_SIZE], ring: impl Fn(u32) -> Option<u32>)
     changed
 }
 
-/// The key caps inside the title's round ring are round
-/// (`LARP_PROMPT_RING_ROUND`, on unless `0`; with `LARP_KEYMAP_SCREEN=1`,
-/// which owns the icon draw's detour).
+/// The key caps inside the title's round ring (`LARP_PROMPT_RING_ROUND`, off
+/// by default so hold prompts keep the rounded square key cap; set `1` for
+/// the round cap variant; with `LARP_KEYMAP_SCREEN=1`, which owns the icon
+/// draw's detour).
 static RING_ROUND: LazyLock<bool> =
-    LazyLock::new(|| larp_core::switch::tri("LARP_PROMPT_RING_ROUND").unwrap_or(true));
+    LazyLock::new(|| larp_core::switch::tri("LARP_PROMPT_RING_ROUND").unwrap_or(false));
 static RING_LINES: AtomicU64 = AtomicU64::new(0);
 static UNFRAMED_LINES: AtomicU64 = AtomicU64::new(0);
 
@@ -2085,6 +2572,15 @@ unsafe extern "C" fn icon_draw_hook(
         crate::promptrelayout::note_icon_draw();
         // SAFETY: the detour stored the copy before the hook could be reached.
         let call = |l: usize| { std::mem::transmute::<usize, IconDrawFn>(original)(a, l, c, d, e, f, g, h, i, j, k) };
+        // After the title filled its size table (arg 10) with 64 px cells:
+        // the wide key caps' real widths, so the layouts that read the table
+        // (`UIIcon` `0x1458c9570`, `UIText` `0x1422b908a`) make room for them.
+        let finish = |l: usize| -> u64 {
+            let r = call(l);
+            // SAFETY: the draw's own list and size table, alive for this call.
+            widen_icon_sizes(l, j);
+            r
+        };
         let have = list != 0 && readable(list, ICON_LIST_SIZE);
         let mut copy = [0u8; ICON_LIST_SIZE];
         if have {
@@ -2104,20 +2600,12 @@ unsafe extern "C" fn icon_draw_hook(
         }
         // The list the title gets when K3 leaves it.
         let kept = if ringed { copy.as_ptr() as usize } else { list };
-        if !k3_live() || !controls_shown() || !have || !key_icons_on() {
-            return call(kept);
-        }
-        let count = u32::from_le_bytes(copy[ICON_LIST_COUNT..ICON_LIST_COUNT + 4].try_into().unwrap_or_default());
-        if count != 1 {
-            return call(kept);
+        if !have || u32::from_le_bytes(copy[ICON_LIST_COUNT..ICON_LIST_COUNT + 4].try_into().unwrap_or_default()) != 1 {
+            return finish(kept);
         }
         let pad_icon = u32::from_le_bytes(copy[0..4].try_into().unwrap_or_default());
-        let Some(index) = CELL_ICONS.iter().position(|&n| n == pad_icon) else { return call(kept) };
-        let Some(info) = CELLS_NOW.lock().unwrap_or_else(|e| e.into_inner())[index] else { return call(kept) };
-        let current = peek::<u32>(info.cell + CELL_CURRENT).map_or(0, |n| n as usize).min(CELL_MAX - 1);
-        // In the ring (a hold action of the preview) the cell's key icon is
-        // round too, as every framed key icon above.
-        let key_icon = info.icons[current].or(info.icons[0]).map(|icon| cell_icon(icon, ring_on, larp_game::prompts::ring_icon));
+        let PreviewIcon::Replace(key) = preview_icon(&[pad_icon]) else { return finish(kept) };
+        let key_icon = key.map(|icon| cell_icon(icon, ring_on, larp_game::prompts::ring_icon));
         match key_icon {
             Some(icon) => copy[0..4].copy_from_slice(&icon.to_le_bytes()),
             // No key icon for the cell's action: no pad picture either (the key
@@ -2133,7 +2621,7 @@ unsafe extern "C" fn icon_draw_hook(
                 "keymap screen: K3 the cell's pad icon drawn as the key icon of its action (0x2a52d80, Main_Button_{key_icon})"
             );
         }
-        call(copy.as_ptr() as usize)
+        finish(copy.as_ptr() as usize)
     }
 }
 
@@ -2460,10 +2948,11 @@ fn keys_text_of(i: u32, icons: bool) -> String {
     // The selected key of the focused row (the arrows, the mouse over it),
     // in the screen's selection colour, as the reference's focused cell;
     // the key that waits ("...") marked the same way.
-    if icons && (FOCUSED.load(Ordering::Acquire) == i64::from(i) || waiting_here) {
+    let focus = selection();
+    if icons && (focus.row == i64::from(i) || waiting_here) {
         let sel = match *CAPTURE.lock().unwrap_or_else(|e| e.into_inner()) {
             Capture::Waiting { row, slot, .. } if row == i as usize => slot.min(1),
-            _ => SELECTED_SLOT.load(Ordering::Acquire).min(1),
+            _ => focus.slot,
         };
         cells[sel] = selected(&cells[sel], COLOR_OFF);
     }
@@ -2478,13 +2967,13 @@ pub(crate) fn hover_slot(row: u32, slot: Option<usize>) {
     if INERT_TOP.load(Ordering::Acquire) != 0 {
         return;
     }
-    if FOCUSED.load(Ordering::Acquire) != i64::from(row) {
-        // The focus moves to that row first (the next update); the key is
-        // chosen once it is there.
+    let mut focus = FOCUSED.lock().unwrap_or_else(|e| e.into_inner());
+    if focus.row != i64::from(row) {
         PENDING_SLOT.store(slot + 1, Ordering::Release);
         return;
     }
-    if SELECTED_SLOT.swap(slot, Ordering::AcqRel) != slot {
+    if focus.set_slot(slot) {
+        drop(focus);
         refresh_text(row);
     }
 }
@@ -2526,6 +3015,11 @@ pub(crate) fn row_fields(i: u32) -> Option<crate::keymaprow::RowFields> {
         }
     }
     let state = *CAPTURE.lock().unwrap_or_else(|e| e.into_inner());
+    apply_capture(&mut f, i, state);
+    Some(f)
+}
+
+fn apply_capture(f: &mut crate::keymaprow::RowFields, i: u32, state: Capture) {
     match state {
         Capture::Waiting { row, slot, .. } if row == i as usize && slot < 2 => {
             f.token[slot].clear();
@@ -2541,37 +3035,35 @@ pub(crate) fn row_fields(i: u32) -> Option<crate::keymaprow::RowFields> {
         }
         _ => {}
     }
-    Some(f)
 }
 
 /// A key cell's words (rich text): the key's icon token, else its short
 /// name (both with `LARP_KEYMAP_ROW_NAMES=1`); red when that key is in a
-/// conflict; "..." (or "K?" while a conflict is asked) in the screen's
-/// selection colour while the cell waits for a key.
+/// conflict. Let the native text style supply contrast during capture.
 fn cell_words(i: u32, slot: usize) -> String {
     let Some(f) = row_fields(i) else { return String::new() };
-    let (token, text) = (&f.token[slot], &f.text[slot]);
+    let marked = crate::keymaprow::stage() == 3 && focused_cell() == Some((i, slot));
+    format_cell(&f, slot, marked, *CONFLICT_RED)
+}
+
+fn format_cell(f: &crate::keymaprow::RowFields, slot: usize, marked: bool, red: bool) -> String {
+    let (Some(token), Some(text)) = (f.token.get(slot), f.text.get(slot)) else { return String::new() };
     let key = match (token.is_empty(), text.is_empty()) {
         (false, false) => format!("{token} {text}"),
         (false, true) => token.clone(),
         _ => text.clone(),
     };
     let key = if f.capturing[slot] {
-        format!("{SELECT_ON}{key}{COLOR_OFF}")
-    } else if f.key_conflict[slot] && *CONFLICT_RED {
+        // The pending key replaces the old key, including its conflict tint.
+        return if marked { format!("{SELECT_ON}{key}{COLOR_OFF}") } else { key };
+    } else if f.key_conflict[slot] && red {
         format!("{RED_ON}{key}{COLOR_OFF}")
     } else {
         key
     };
-    // The row focuses as a whole (stage 3): the selected cell of the focused
-    // row (the arrows, the mouse) in the screen's selection colour (stage 8
-    // draws its focus box from the row's data instead).
-    if !crate::keymaprow::cells_focus()
-        && !crate::keymaprow::row_data()
-        && !f.capturing[slot]
-        && FOCUSED.load(Ordering::Acquire) == i64::from(i)
-        && SELECTED_SLOT.load(Ordering::Acquire) == slot
-    {
+    // Only stage 3 uses brackets. The other modes leave normal text and
+    // icons untinted so the native text conversion can follow the background.
+    if marked {
         selected(&key, COLOR_OFF)
     } else {
         key
@@ -2628,10 +3120,6 @@ fn key_token(key: u32) -> String {
         None => key_name(key),
     }
 }
-
-/// The slot of the focused row the keys act on (0 = key 1, 1 = key 2):
-/// the arrows (`INPUT_FRONTEND_LEFT`/`_RIGHT`) choose it, as RDR2's columns.
-static SELECTED_SLOT: AtomicUsize = AtomicUsize::new(0);
 
 /// The row's columns: action | key 1 | key 2. The label is the title's rich
 /// text (`IsRichText` of `settings_list_item_value`'s `TXT_Label`), which its
@@ -2719,8 +3207,9 @@ fn row_words(i: u32) -> String {
             if slot == 0 { columns(&name, &asking, &cell(1)) } else { columns(&name, &cell(0), &asking) }
         }
         _ => {
-            let focused = FOCUSED.load(Ordering::Acquire) == i as i64;
-            let sel = SELECTED_SLOT.load(Ordering::Acquire);
+            let focus = selection();
+            let focused = focus.row == i as i64;
+            let sel = focus.slot;
             let one = |slot: usize| if focused && slot == sel { selected(&cell(slot), COLOR_OFF) } else { cell(slot) };
             columns(&name, &one(0), &one(1))
         }
@@ -2829,25 +3318,49 @@ pub(crate) fn page_shown() -> bool {
     ACTIVE.load(Ordering::Acquire) && TAB_SHOWN.load(Ordering::Acquire)
 }
 
-/// The focused row of ours (not the restore row).
-pub(crate) fn focused_row() -> Option<u32> {
-    let f = FOCUSED.load(Ordering::Acquire);
-    (f >= 0 && f != i64::from(RESTORE_ROW)).then_some(f as u32)
+/// SETTINGS maps DeleteInputMapping and CustomizeInputs to the same RS
+/// action. Only clearSelectable has the IB_DELETE hint. Keep the title's
+/// translation from the UI thread in case the prompt already expanded it.
+static CLEAR_HINT: Mutex<Option<String>> = Mutex::new(None);
+struct FooterCommand {
+    action: &'static str,
+    fallback: u32,
 }
 
-/// The selected cell of the focused row (0 = key 1, 1 = key 2).
-pub(crate) fn selected_slot() -> usize {
-    SELECTED_SLOT.load(Ordering::Acquire).min(1)
+const REMAP: FooterCommand = FooterCommand { action: "INPUT_FRONTEND_ACCEPT", fallback: RETURN };
+const CLEAR: FooterCommand = FooterCommand { action: "INPUT_FRONTEND_DELETE", fallback: DELETE };
+
+/// The selectable commands remain usable when both key slots are empty.
+/// Keep the fallback shared with the page's key polling.
+pub(crate) fn footer_fallback(action: u32) -> Option<u32> {
+    [REMAP, CLEAR].into_iter().find(|cmd| joaat(cmd.action) == action).map(|cmd| cmd.fallback)
 }
 
-/// The mouse is on cell `slot` of the focused row (`crate::menupointer`, the
-/// two-cell row focused as a whole): it becomes the selected cell.
-pub(crate) fn hover_cell(slot: usize) {
-    if slot > 1 || SELECTED_SLOT.swap(slot, Ordering::AcqRel) == slot {
-        return;
+fn clear_hint(text: &str, localized: Option<&str>) -> bool {
+    let label = text.strip_prefix('~').and_then(|s| s.strip_suffix('~')).unwrap_or(text);
+    label == crate::keymaprow::HINT_DELETE || (!text.is_empty() && localized == Some(text))
+}
+
+/// Resolve just the clear hint's display token. The selectable, its message
+/// and the input action read by the title remain unchanged.
+pub(crate) fn footer_action(hash: u32, hint: impl FnOnce() -> Option<String>) -> Option<u32> {
+    if hash != joaat("INPUT_FRONTEND_RS")
+        || !(PAGE_ACTIVE.load(Ordering::Acquire) || page_shown())
+        || !screen_live()
+        || !(crate::keymaprow::cells_focus() || crate::keymaprow::row_data())
+        || !key_icons_on()
+    {
+        return None;
     }
-    if let Some(row) = focused_row() {
-        refresh_text(row);
+    let text = hint()?;
+    let localized = CLEAR_HINT.lock().unwrap_or_else(|e| e.into_inner());
+    clear_hint(&text, localized.as_deref()).then_some(joaat(CLEAR.action))
+}
+
+/// Stages 3/8: a hover over a cell of a whole-row focus.
+pub(crate) fn hover_cell(slot: usize) {
+    if let Some((row, _)) = focused_cell() {
+        hover_slot(row, Some(slot));
     }
 }
 
@@ -2890,6 +3403,10 @@ fn pool_used() -> u32 {
 /// # Safety
 /// `list` is the list `0x239d470` is building, on the UI thread.
 unsafe fn build_rows(list: usize) -> (u32, u32, u32) {
+    crate::keymaprow::begin_list();
+    if crate::keymaprow::cells_focus() {
+        reset_selection();
+    }
     // SAFETY: the title's own arguments of this call (or the caller's promise)
     // and objects read out of them or of its image, read through
     // `crate::memcheck`'s checked copies, on the title's thread.
@@ -3004,6 +3521,9 @@ unsafe fn build_rows(list: usize) -> (u32, u32, u32) {
             // is the title's IB_DELETE). Without its words the footer leaves the
             // hint out (10/12, stage 8: only "Excluir" showed).
             // The UI thread (a new entry learns the class).
+            let hint = crate::keymaprow::HINT_DELETE;
+            let clear = title_text(joaat(hint)).or_else(|| title_text(joaat_exact(hint)));
+            *CLEAR_HINT.lock().unwrap_or_else(|e| e.into_inner()) = clear;
             set_text(joaat(crate::keymaprow::HINT_REMAP), &say("hint_remap"), true);
         }
         note_differences();
@@ -3418,7 +3938,8 @@ unsafe extern "C" fn tab_build_site(list: usize, tab: *const u32) -> u64 {
     }
 }
 
-static LAST_FOCUSED: AtomicI64 = AtomicI64::new(-2);
+// The previous screen update, before any intervening hover callbacks.
+static LAST_FOCUSED: Mutex<Selection> = Mutex::new(Selection::EMPTY);
 
 /// In place of `0x2350ff0`: the title's update, then the focused row of our
 /// tab and a rebuild asked for.
@@ -3438,6 +3959,7 @@ unsafe extern "C" fn screen_update_hook(screen: usize) -> u64 {
         if page_flags_reset(CONTROLS_FRAME.load(Ordering::Acquire), larp_gpu::frame::current())
             && (PAGE_ACTIVE.swap(false, Ordering::AcqRel) | TAB_SHOWN.swap(false, Ordering::AcqRel))
         {
+            reset_selection();
             PAGE_OPEN.store(false, Ordering::Release);
             PAGE_CLOSE.store(false, Ordering::Release);
             WIDE_NOW.lock().unwrap_or_else(|e| e.into_inner()).take();
@@ -3536,10 +4058,12 @@ unsafe extern "C" fn screen_update_hook(screen: usize) -> u64 {
         }
         let shown = tab == TAB_ID;
         if TAB_SHOWN.swap(shown, Ordering::AcqRel) != shown {
+            if !shown {
+                reset_selection();
+            }
             tracing::info!(shown, "keymap screen: K4 the keyboard page is {}", if shown { "shown" } else { "left" });
         }
         if !shown {
-            FOCUSED.store(NONE, Ordering::Release);
             RESTORE_BEHAVIOUR.store(0, Ordering::Release);
             if controls && REBUILD.swap(false, Ordering::AcqRel) {
                 // SAFETY: the title's rebuild of the current tab, with its
@@ -3628,6 +4152,7 @@ unsafe extern "C" fn screen_update_hook(screen: usize) -> u64 {
             if say_once("rebuild") || after != index {
                 tracing::info!(focused_before = index, focused_after = after, "keymap screen: K4 the tab was rebuilt by the title's 0x239d1b0 (focus kept if both are equal)");
             }
+            if after != u32::MAX { index = after; }
         }
         let mut row = 0usize;
         let mut a = 0u64;
@@ -3648,29 +4173,23 @@ unsafe extern "C" fn screen_update_hook(screen: usize) -> u64 {
         // rows' navs, L4).
         let index_row = (index_focused >= 0 && index_focused != i64::from(RESTORE_ROW)).then_some(index_focused as u32);
         let widget = crate::keymaprow::frame(index_row);
-        let focused = match widget {
-            Some(Some((r, _))) => i64::from(r),
-            Some(None) => NONE,
-            None => index_focused,
-        };
-        FOCUSED.store(focused, Ordering::Release);
-        let before_focus = LAST_FOCUSED.swap(focused, Ordering::Relaxed);
-        let slot_before = SELECTED_SLOT.load(Ordering::Acquire);
-        if let Some(Some((_, slot))) = widget {
-            SELECTED_SLOT.store(slot, Ordering::Release);
-            if before_focus == focused && slot != slot_before && crate::keymaprow::cells_focus() {
-                // R6: the title's `rowNav` moved between the row's cells.
-                static LINES: AtomicU32 = AtomicU32::new(0);
-                if LINES.fetch_add(1, Ordering::Relaxed) < 100 {
-                    tracing::info!(row = focused, cell_before = slot_before + 1, cell = slot + 1, "keymap row: R6 the focused cell changed on the same row (the title's rowNav)");
-                }
+        let current = {
+            let mut focus = FOCUSED.lock().unwrap_or_else(|e| e.into_inner());
+            if let Some(cell) = widget {
+                *focus = Selection::from_widget(cell);
+            } else if focus.row != index_focused {
+                let pending = PENDING_SLOT.swap(0, Ordering::AcqRel);
+                *focus = Selection { row: index_focused, slot: pending.saturating_sub(1).min(1) };
             }
-        } else if before_focus != focused {
-            // A key the mouse chose on the row before the focus got there.
-            let pending = PENDING_SLOT.swap(0, Ordering::AcqRel);
-            SELECTED_SLOT.store(pending.saturating_sub(1).min(1), Ordering::Release);
-        }
-        if before_focus != focused {
+            *focus
+        };
+        let previous = std::mem::replace(&mut *LAST_FOCUSED.lock().unwrap_or_else(|e| e.into_inner()), current);
+        let focused = current.row;
+        let before_focus = previous.row;
+        let slot_before = previous.slot;
+        // Native focus changes update the cell's own style. Rebinding all
+        // text and inline icons on every move causes needless relayout.
+        if before_focus != focused && !crate::keymaprow::cells_focus() {
             if before_focus >= 0 {
                 refresh_text(before_focus as u32);
             }
@@ -3996,7 +4515,7 @@ unsafe fn log_cell_move(base: usize, list: usize, index: u32, row_before: i64, s
     if LINES.fetch_add(1, Ordering::Relaxed) >= 300 {
         return;
     }
-    let slot = SELECTED_SLOT.load(Ordering::Acquire);
+    let slot = selection().slot;
     // SAFETY: the caller's promise: the title's lookup of a list row by index.
     let item = |i: u32| unsafe {
         let (mut row, mut a, mut b) = (0usize, 0u64, 0u32);
@@ -4455,7 +4974,7 @@ static PENDING_CLICK: Mutex<Option<(f32, bool, Instant, i64, bool)>> = Mutex::ne
 /// row's focus, so nothing is clicked).
 pub(crate) fn click_after_focus(fraction: f32, clear: bool, already_focused: bool) {
     *PENDING_CLICK.lock().unwrap_or_else(|e| e.into_inner()) =
-        Some((fraction, clear, Instant::now(), FOCUSED.load(Ordering::Acquire), already_focused));
+        Some((fraction, clear, Instant::now(), selection().row, already_focused));
 }
 
 /// What a pending click does at a page update.
@@ -4519,7 +5038,7 @@ fn take_pending_click(focused: i64) {
 /// The click on the focused row of ours (`fraction`: the cursor's place
 /// across the row, 0 left .. 1 right): left half = key 1, right half = key 2.
 pub fn click_focused(fraction: f32) -> bool {
-    let focused = FOCUSED.load(Ordering::Acquire);
+    let focused = selection().row;
     if focused == NONE {
         return false;
     }
@@ -4553,7 +5072,7 @@ pub fn clear_click(row: u32, slot: usize) -> bool {
 
 /// The right click on the focused row of ours (`fraction` across the row).
 pub fn clear_click_focused(fraction: f32) -> bool {
-    let focused = FOCUSED.load(Ordering::Acquire);
+    let focused = selection().row;
     focused != NONE && clear_click(focused as u32, slot_at(fraction))
 }
 
@@ -4696,8 +5215,8 @@ fn poll_inner(keys: impl Iterator<Item = u8>) -> bool {
     // capture = `INPUT_FRONTEND_KEYMAPPING_CANCEL` (or `CancelInputMapping`),
     // the warning screen's no = `INPUT_FRONTEND_CANCEL`.
     let hit = |keys: &[u32]| pressed.iter().any(|k| keys.contains(k));
-    let accept = hit(&action_keys("INPUT_FRONTEND_ACCEPT", RETURN));
-    let delete = hit(&action_keys("INPUT_FRONTEND_DELETE", DELETE));
+    let accept = hit(&action_keys(REMAP.action, REMAP.fallback));
+    let delete = hit(&action_keys(CLEAR.action, CLEAR.fallback));
     let cancel_keys = action_keys("INPUT_FRONTEND_KEYMAPPING_CANCEL", ESCAPE);
     let back = hit(&action_keys("INPUT_FRONTEND_CANCEL", ESCAPE));
     let mut state = CAPTURE.lock().unwrap_or_else(|e| e.into_inner());
@@ -4760,7 +5279,8 @@ fn poll_inner(keys: impl Iterator<Item = u8>) -> bool {
     let before = *state;
     match *state {
         Capture::Idle => {
-            let focused = FOCUSED.load(Ordering::Acquire);
+            let focus = selection();
+            let focused = focus.row;
             if !TAB_SHOWN.load(Ordering::Acquire) || focused == NONE || crate::settings::is_open_now() {
                 return false;
             }
@@ -4771,7 +5291,7 @@ fn poll_inner(keys: impl Iterator<Item = u8>) -> bool {
             // the cells and the slot follows it.
             if (left || right) && focused != i64::from(RESTORE_ROW) && (crate::keymaprow::stage() < 5 || !crate::keymaprow::cells_focus()) {
                 let slot = usize::from(right);
-                if SELECTED_SLOT.swap(slot, Ordering::AcqRel) != slot {
+                if FOCUSED.lock().unwrap_or_else(|e| e.into_inner()).set_slot(slot) {
                     drop(state);
                     refresh_text(focused as u32);
                     return false;
@@ -4783,7 +5303,7 @@ fn poll_inner(keys: impl Iterator<Item = u8>) -> bool {
                 // next lines show the cell, and no "page left" (tab changed).
                 static LINES: AtomicU32 = AtomicU32::new(0);
                 if LINES.fetch_add(1, Ordering::Relaxed) < 60 {
-                    let cell = SELECTED_SLOT.load(Ordering::Acquire);
+                    let cell = focus.slot;
                     tracing::info!(
                         key = if left { "left" } else { "right" },
                         row = focused,
@@ -4793,7 +5313,7 @@ fn poll_inner(keys: impl Iterator<Item = u8>) -> bool {
                     );
                 }
             }
-            let slot = if shift { 1 } else { SELECTED_SLOT.load(Ordering::Acquire) };
+            let slot = if shift { 1 } else { focus.slot };
             let customize = accept || native & NATIVE_CUSTOMIZE != 0;
             let start = start_of(focused == i64::from(RESTORE_ROW), *EDIT, *RESTORE);
             if customize && start != Start::Nothing {
@@ -5493,6 +6013,10 @@ pub unsafe fn install(base: usize) {
         ("230bbba (FlowOp link call)", LINK_SITE, &LINK_SITE_CODE),
         ("239d3de (tab list build call)", TAB_BUILD_SITE, &TAB_BUILD_SITE_CODE),
     ];
+    let ui_icon: [(&str, usize, &[u8]); 2] = [
+        ("1be4230 (prompt icon measure)", UI_ICON_MEASURE, &UI_ICON_MEASURE_PROLOGUE),
+        ("1be3bb0 (UIIcon size)", UI_ICON_SIZE, &UI_ICON_SIZE_PROLOGUE),
+    ];
     let detoured: [(&str, usize, &[u8]); 5] = [
         ("37580d0 (text lookup)", TEXT_LOOKUP, &TEXT_LOOKUP_CODE),
         ("23a5590 (register the tabs)", REGISTER_ALL, &REGISTER_ALL_CODE),
@@ -5504,12 +6028,26 @@ pub unsafe fn install(base: usize) {
         .iter()
         .chain(more.iter())
         .chain(page.iter())
+        .chain(ui_icon.iter())
         .find(|&&(_, rva, code)| !bytes_match(base, rva, code))
         .or_else(|| detoured.iter().find(|&&(_, rva, code)| !function_matches(base, rva, code)));
     if let Some(&(what, rva, _)) = bad {
         tracing::warn!(
             at = format_args!("{:#x}", PREFERRED + rva),
             function = what,
+            "keymap screen: not build 1.0.2.1's code: no hooks (LARP_KEYMAP_SCREEN ignored)"
+        );
+        return;
+    }
+    // The token resolver `0x1d87150`: the prompt text log (`crate::prompttext`,
+    // installed before this module) may already have detoured it; its hook
+    // notes the list through `note_resolved_list` too. Otherwise this
+    // module detours it (below).
+    let token_hooked = crate::prompttext::token_icons_hooked();
+    if !token_hooked && !bytes_match(base, TOKEN_ICONS, &TOKEN_ICONS_PROLOGUE) {
+        tracing::warn!(
+            at = format_args!("{:#x}", PREFERRED + TOKEN_ICONS),
+            function = "1d87150 (prompt token icons)",
             "keymap screen: not build 1.0.2.1's code: no hooks (LARP_KEYMAP_SCREEN ignored)"
         );
         return;
@@ -5579,9 +6117,11 @@ pub unsafe fn install(base: usize) {
             return;
         }
     }
-    let detours: [(&str, usize, &[u8], usize, &AtomicUsize); 6] = [
+    let detours: [(&str, usize, &[u8], usize, &AtomicUsize); 8] = [
         ("27f6c70 (icon number check)", ICON_NUMBER, &ICON_NUMBER_PROLOGUE, icon_number_hook as *const () as usize, &ORIGINAL_ICON_NUMBER),
         ("2a52d80 (input icons' draw)", ICON_DRAW, &ICON_DRAW_PROLOGUE, icon_draw_hook as *const () as usize, &ORIGINAL_ICON_DRAW),
+        ("1be4230 (prompt icon measure)", UI_ICON_MEASURE, &UI_ICON_MEASURE_PROLOGUE, ui_icon_measure_hook as *const () as usize, &ORIGINAL_UI_ICON_MEASURE),
+        ("1be3bb0 (UIIcon size)", UI_ICON_SIZE, &UI_ICON_SIZE_PROLOGUE, ui_icon_size_hook as *const () as usize, &ORIGINAL_UI_ICON_SIZE),
         ("2331730 (hotkey message handler)", HOTKEY_HANDLER, &HOTKEY_HANDLER_PROLOGUE, hotkey_hook as *const () as usize, &ORIGINAL_HOTKEY),
         ("27db550 (restore defaults state)", RESTORE_STATE_ENTER, &RESTORE_STATE_PROLOGUE, restore_state_hook as *const () as usize, &ORIGINAL_RESTORE_STATE),
         ("2390070 (fill a cell)", FILL_CELL, &FILL_CELL_PROLOGUE, fill_cell_hook as *const () as usize, &ORIGINAL_FILL_CELL),
@@ -5592,6 +6132,22 @@ pub unsafe fn install(base: usize) {
         // or RIP-relative operands at the function's entry (read in 1.0.2.1).
         if let Err(e) = unsafe { larp_loader::detour(base + rva, prologue, &[], hook, original) } {
             tracing::warn!(function = what, error = %e, "keymap screen: hook not placed: the rest left out");
+            return;
+        }
+    }
+    if !token_hooked {
+        // SAFETY: the caller's promise; whole instructions (pushes) without
+        // branches or RIP-relative operands, at the function's entry (checked above).
+        if let Err(e) = unsafe {
+            larp_loader::detour(
+                base + TOKEN_ICONS,
+                &TOKEN_ICONS_PROLOGUE,
+                &[],
+                token_icons_hook as *const () as usize,
+                &ORIGINAL_TOKEN_ICONS,
+            )
+        } {
+            tracing::warn!(function = "1d87150 (prompt token icons)", error = %e, "keymap screen: hook not placed: the rest left out");
             return;
         }
     }
@@ -5620,6 +6176,8 @@ pub unsafe fn install(base: usize) {
     }
     // The setting itself is read again each time ([`k3_live`]).
     K3_LIVE.store(on && *CELLS, Ordering::Release);
+    // SAFETY: the same mapped title image; its UI threads have not started.
+    unsafe { promptgroup::validate(base) };
     if on && (*TAB_ON || *OWN_TAB) {
         // The native row of the page (`LARP_KEYMAP_ROW_STAGE`), its hooks
         // after this module's.
@@ -5705,6 +6263,28 @@ mod tests {
     }
 
     #[test]
+    fn only_the_clear_selectable_matches_the_delete_hint() {
+        assert!(clear_hint("IB_DELETE", None));
+        assert!(clear_hint("~IB_DELETE~", None));
+        assert!(clear_hint("Excluir", Some("Excluir")));
+        for text in ["", "IB_DELETE_ALL", "Excluir tudo", crate::keymaprow::HINT_REMAP, "CustomizeInputs"] {
+            assert!(!clear_hint(text, Some("Excluir")));
+        }
+        assert!(!clear_hint("", Some("")));
+    }
+
+    #[test]
+    fn hold_confirm_keeps_r_in_the_ring() {
+        use larp_game::prompts::{native_icon_text, native_number};
+        let r = native_number(u32::from(b'R')).unwrap();
+        let mut list = icon_list(&[r], 1, 0);
+        assert!(ring_list(&mut list, ring));
+        assert_eq!(list_icons(&list), [0x452]);
+        assert_eq!(native_icon_text(list_icons(&list)[0]), "R");
+        assert!(!ring_list(&mut list, ring));
+    }
+
+    #[test]
     fn a_framed_list_gets_the_round_variant_of_each_key_cap() {
         // L (the screenshot's RÁDIO) beside the title's A and the left button.
         let mut list = icon_list(&[0x14C, 30, 0x200, 0x300], 4, 0x01);
@@ -5748,6 +6328,58 @@ mod tests {
         assert!(ring_list(&mut list, ring));
         assert_eq!(list_icons(&list), [0x441, 0x442, 0x443, 0x444, 0x445, 0x446]);
         assert_eq!(u32::from_le_bytes(list[ICON_LIST_COUNT..ICON_LIST_COUNT + 4].try_into().unwrap()), 1000);
+    }
+
+    #[test]
+    fn selection_tracks_the_widget_across_columns_recycling_and_reentry() {
+        let mut focus = Selection::from_widget(Some((3, 0)));
+        assert_eq!(focus.cell(), Some((3, 0)));
+        assert!(focus.set_slot(1));
+        assert!(!focus.set_slot(1));
+        assert!(!focus.set_slot(2));
+        assert_eq!(focus.cell(), Some((3, 1)));
+        // Native navigation owns both coordinates, even at a reused address.
+        for cell in [Some((4, 1)), Some((4, 0)), None, Some((486, 1)), None, Some((0, 0))] {
+            focus = Selection::from_widget(cell);
+            assert_eq!(focus.cell(), cell);
+        }
+        assert_eq!(Selection::from_widget(Some((RESTORE_ROW, 1))), Selection::EMPTY);
+        assert_eq!(Selection::from_widget(Some((7, 2))), Selection::EMPTY);
+    }
+
+    #[test]
+    fn cell_text_follows_capture_conflict_clear_and_restore_without_overpainting_focus() {
+        let mut fields = crate::keymaprow::RowFields::default();
+        fields.token[0] = "~INPUT_338~".into();
+        fields.text[1] = "\u{2014}".into();
+        let words = |f: &crate::keymaprow::RowFields, slot| format_cell(f, slot, false, true);
+        assert_eq!(words(&fields, 0), "~INPUT_338~");
+        assert_eq!(words(&fields, 1), "\u{2014}");
+        fields.key_conflict[0] = true;
+        assert_eq!(words(&fields, 0), "~COLOR_RED~~INPUT_338~~s~");
+        assert_eq!(format_cell(&fields, 0, false, false), "~INPUT_338~");
+        let waiting = Capture::Waiting { row: 4, slot: 0, armed: true };
+        let mut pending = fields.clone();
+        apply_capture(&mut pending, 3, waiting);
+        assert_eq!(pending, fields);
+        apply_capture(&mut pending, 4, waiting);
+        assert_eq!(words(&pending, 0), "...");
+        assert_eq!(words(&pending, 1), "\u{2014}");
+        for state in [
+            Capture::Conflict { row: 4, slot: 0, key: RETURN, armed: true },
+            Capture::Dialog { conflict: Some((4, 0, RETURN)), armed: true, since: Instant::now() },
+        ] {
+            let mut question = fields.clone();
+            apply_capture(&mut question, 4, state);
+            assert_eq!(words(&question, 0), "Enter?");
+            assert_eq!(words(&question, 1), "\u{2014}");
+        }
+        fields.key_conflict[0] = false;
+        fields.token[0].clear();
+        fields.text[0] = "\u{2014}".into();
+        assert_eq!(words(&fields, 0), "\u{2014}");
+        fields.text[0] = "R".into();
+        assert_eq!(words(&fields, 0), "R");
     }
 
     #[test]
@@ -6035,6 +6667,75 @@ mod tests {
         }
         assert_eq!(slot_at(0.1), 0);
         assert_eq!(slot_at(0.95), 1);
+    }
+
+    #[test]
+    fn wide_cells_are_as_wide_as_their_art() {
+        // The art carries the gap after the cap: the table gets the art's
+        // own width (136 or 96 px), not the cap's cell plus room.
+        assert_eq!(larp_game::prompts::wide_icon_width(0x100 + 0x20), Some(136.0));
+        assert_eq!(larp_game::prompts::wide_icon_width(0x100 + 0x09), Some(96.0));
+        assert_eq!(larp_game::prompts::wide_icon_width(0x100 + 0x0D), Some(136.0));
+        assert_eq!(larp_game::prompts::wide_icon_width(0x100 + 0x41), None);
+    }
+
+    #[test]
+    fn wide_icon_measure_replaces_the_cells_with_the_art_widths() {
+        // One wide cap: its art's width in place of the 64 px cell.
+        assert_eq!(widened_icon_measure(&[0x100 + 0x20], 0), Some(136)); // Space
+        assert_eq!(widened_icon_measure(&[0x100 + 0x0D], 0), Some(136)); // Enter
+        assert_eq!(widened_icon_measure(&[0x100 + 0x08], 0), Some(136)); // Backspace
+        assert_eq!(widened_icon_measure(&[0x100 + 0x09], 0), Some(96)); // Tab
+        // Stock icons keep the title's own sum: no override.
+        assert_eq!(widened_icon_measure(&[0x100 + 0x41], 0), None);
+        assert_eq!(widened_icon_measure(&[0x100 + 0x41, 0x100 + 0x42], 24), None);
+        assert_eq!(widened_icon_measure(&[], 0), None);
+        // Several icons: sum of the widths + (N - 1) * (gutter + 8), as
+        // `0x1be4230` does with 64 px cells.
+        assert_eq!(widened_icon_measure(&[0x100 + 0x20, 0x100 + 0x41], 0), Some(136 + 64 + 8));
+        assert_eq!(widened_icon_measure(&[0x100 + 0x09, 0x100 + 0x41], 24), Some(96 + 64 + 32));
+        // The title's formula for two stock icons (the baseline this replaces).
+        assert_eq!(2 * UI_ICON_STOCK_CELL + (2 - 1) * (24 + UI_ICON_GUTTER_BASE), 160);
+    }
+
+    #[test]
+    fn a_dynamic_prompt_takes_the_bound_keys_width_without_changing_its_neighbor() {
+        let show = |icon| {
+            let width = widened_icon_measure(&[icon], 0).unwrap_or(UI_ICON_STOCK_CELL);
+            (width, width + 16)
+        };
+        let use_f = larp_game::prompts::native_number(b'F' as u32).unwrap();
+        let use_space = larp_game::prompts::native_number(0x20).unwrap();
+        assert_eq!(show(use_f), (64, 80));
+        assert_eq!(show(use_space), (136, 152));
+        assert_eq!(show(use_f), (64, 80));
+        assert_eq!(show(30), (64, 80)); // controller
+        assert_eq!(widened_icon_measure(&[use_space, use_f], 24), Some(232));
+    }
+
+    #[test]
+    fn controls_preview_measures_the_current_key_not_the_pad() {
+        let mut row = CellInfo { cell: 0, icons: [None; CELL_MAX] };
+        row.icons[0] = Some(0x120);
+        row.icons[1] = Some(0x143);
+        assert_eq!(CELL_ICONS[11], 30);
+        assert_eq!(widened_icon_measure(&[CELL_ICONS[11]], 0), None);
+        assert_eq!(widened_icon_measure(&[row.selected(0).unwrap()], 0), Some(136));
+        assert_eq!(widened_icon_measure(&[row.selected(1).unwrap()], 0), None);
+        assert_eq!(row.selected(2), Some(0x120));
+        assert_eq!(row.selected(usize::MAX), Some(0x120));
+    }
+
+    #[test]
+    fn nested_wide_measurements_do_not_leak_state() {
+        assert_eq!(MEASURE_WIDENED.get(), None);
+        let (_, outer) = scoped_measure(&MEASURE_WIDENED, false, || {
+            let (_, inner) = scoped_measure(&MEASURE_WIDENED, false, || MEASURE_WIDENED.set(Some(true)));
+            assert!(inner);
+            assert_eq!(MEASURE_WIDENED.get(), Some(false));
+        });
+        assert!(!outer);
+        assert_eq!(MEASURE_WIDENED.get(), None);
     }
 
     #[test]

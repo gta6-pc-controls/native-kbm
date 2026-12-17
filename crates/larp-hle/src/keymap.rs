@@ -62,7 +62,7 @@
 //! that key an EXCLUSIVE alias (only this action is on it). At the key's
 //! press, when exactly one action with such a route has a prompt on screen
 //! whose text has its marker (built by the title in the last
-//! [`PROMPT_WINDOW_US`], `crate::promptroute` notes it, [`note_prompt`]),
+//! [`PROMPT_WINDOW_US`], `crate::promptroute` notes it, [`note_prompt_from`]),
 //! the key goes as that action's alias; with none or two, the key goes as
 //! itself (the table's own action: entering the vehicle) or by its context
 //! route. Declared rule by rule in the table. `KEY:MARKER@MS` gives the rule
@@ -71,7 +71,9 @@
 //! lock-on's taunt on F: built once, kept); `KEY:MARKER@shown` keeps it on
 //! screen while the contexts it was built in (the base OnFoot/InVehicle left
 //! out) all stay on, with no context named in the table (the lock-on's
-//! prompts built while locked on or while aiming). Such rules win over a
+//! prompts built while locked on or while aiming). A widget or world prompt
+//! also ends when its own signal stops, including in a base context where
+//! the signal keeps it alive beyond the window. Such rules win over a
 //! second prompt of the same key on screen. `+KEY:MARKER` is a SHARED rule:
 //! the slot is on the exclusive alias and also on its key as without the
 //! rule, so only a prompt on screen changes where the key goes; `A|B` in the
@@ -135,7 +137,7 @@ const PAUSE_ACTIONS: [u32; 2] = [joaat("INPUT_FRONTEND_PAUSE"), joaat("INPUT_FRO
 /// layout: no keyboard or driver sends them; the title's key table,
 /// `crate::inputnames`, names none of them; test `aliases_are_no_real_key`).
 /// The list is `larp_game::prompts`' (the icon of each alias shows its key).
-pub(crate) const ALIAS_CODES: [u32; 24] = larp_game::prompts::KEY_ALIAS_CODES;
+pub(crate) const ALIAS_CODES: [u32; 32] = larp_game::prompts::KEY_ALIAS_CODES;
 
 /// `param` is one of the aliases.
 pub(crate) fn is_alias(param: u32) -> bool {
@@ -164,10 +166,12 @@ impl Dir {
     }
 }
 
-/// Where a binding's keys are live (column 15 (route)): with any of these
-/// contexts of the title on, or (`not`) with none of them on.
+/// Where a binding's keys are live (column 15 (route)): `[KEY:]` for one key
+/// of the binding (none: every key), then with any of these contexts of the
+/// title on, or (`!`) with none of them on.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Route {
+    pub key: Option<u32>,
     pub not: bool,
     pub contexts: Vec<u32>,
     /// A route by prompt: the action whose prompt on screen picks the alias
@@ -198,15 +202,19 @@ pub struct StateRoute {
 const STATE_NAMES: [(&str, u32); 1] = [("armed", crate::input_state::ARMED)];
 
 impl Route {
-    /// `579FFAC8`, `!579FFAC8`, `A,B` (hashes in hex); a state route (see
-    /// [`StateRoute`]); `None` for empty or malformed.
+    /// `[KEY:]579FFAC8`, `[KEY:]!579FFAC8`, `A,B` (hashes in hex); a state route
+    /// (see [`StateRoute`]); `None` for empty or malformed.
     fn parse(text: &str) -> Option<Route> {
         let t = text.trim();
         if t.contains("state:") {
             return Route::parse_state(t);
         }
-        let (not, contexts) = parse_contexts(t);
-        (!contexts.is_empty()).then_some(Route { not, contexts, prompt: None, state: None })
+        let (key, rest) = match t.split_once(':') {
+            Some((k, c)) => (Some(parse_key(k.trim())?), c),
+            None => (None, t),
+        };
+        let (not, contexts) = parse_contexts(rest);
+        (!contexts.is_empty()).then_some(Route { key, not, contexts, prompt: None, state: None })
     }
 
     /// `[KEY:][!]state:NAME[;[!]HASH,HASH]`.
@@ -232,7 +240,7 @@ impl Route {
             Some(c) => c,
             None => (false, Vec::new()),
         };
-        Some(Route { not: ctx_not, contexts, prompt: None, state: Some(StateRoute { name, bit, not, key }) })
+        Some(Route { key: None, not: ctx_not, contexts, prompt: None, state: Some(StateRoute { name, bit, not, key }) })
     }
 
     /// Whether the route holds with these contexts on (none known: none on,
@@ -250,9 +258,9 @@ impl Route {
         (self.contexts.is_empty() || self.holds(on)) && ((bits & s.bit != 0) != s.not)
     }
 
-    /// The route is for `key` (a state route may name one key of the binding).
+    /// The route is for `key` (a context or state route may name one key of the binding).
     pub(crate) fn applies_to(&self, key: u32) -> bool {
-        self.state.and_then(|s| s.key).is_none_or(|k| k == key)
+        self.key.or_else(|| self.state.and_then(|s| s.key)).is_none_or(|k| k == key)
     }
 
     pub(crate) fn text(&self) -> String {
@@ -262,7 +270,8 @@ impl Route {
         let list = self.contexts.iter().map(|c| format!("{c:08X}")).collect::<Vec<_>>().join(",");
         let list = if self.not { format!("!{list}") } else { list };
         let Some(s) = self.state else {
-            return list;
+            let key = self.key.map_or_else(String::new, |k| format!("{}:", key_name(k)));
+            return format!("{key}{list}");
         };
         let key = s.key.map_or_else(String::new, |k| format!("{}:", key_name(k)));
         let not = if s.not { "!" } else { "" };
@@ -689,24 +698,40 @@ impl WorldLife {
     }
 }
 
-/// The life of each `@shown` prompt built with only the base contexts on: the title's own signal
-/// of it on screen, chosen at the build, and its end. (13/12, 19:34:27: the stamp of LOCKON_NEG's
-/// world prompt stopped and the route went on for 60 s in the car through "an option of the action
-/// tested", which the title does for that action elsewhere; the world prompt object was reused and
-/// its `+0xc78` moved again with other bytes.) A prompt's life ends for good when its own signal
-/// stops: neither a reused object nor the action tested elsewhere brings it back; only a new build
-/// of the prompt does.
+/// In 1.0.2.1, 0xb1e8d0 copies the prompt id before calling 0xb1ea80,
+/// but sets the live byte only on return. 0x6fc300 clears that byte by id,
+/// then 0x6faf10 invalidates the id. Check both on subsequent mapper ticks:
+/// an unchanged id is normal, and a live slot can have a different occupant.
+const WIDGET_ID: usize = 0x2ec;
+const WIDGET_LIVE: usize = 0x2f2;
+/// The mapper can run while the UI thread is still inside 0xb1ea80.
+/// A build that never publishes its live byte must also retire.
+const WIDGET_START_TICKS: u8 = 2;
+
+fn widget_state(at: usize) -> Option<(u32, bool)> {
+    let mut bytes = [0; WIDGET_LIVE - WIDGET_ID + 1];
+    // SAFETY: read-only guarded copy of the widget fields, including after retirement.
+    unsafe { crate::memcheck::read_bytes(at.checked_add(WIDGET_ID)?, &mut bytes) }.then(|| {
+        let [a, b, c, d, _, _, live] = bytes;
+        (u32::from_le_bytes([a, b, c, d]), live == 1)
+    })
+}
+
+/// One owner per action. Only a new build can revive an ended prompt,
+/// never a reused slot or another test of the same action elsewhere.
+enum Signal {
+    World(WorldLife),
+    Widget { at: usize, id: u32, seen_live: bool, pending: u8 },
+    Interaction,
+}
+
 #[derive(Default)]
 struct PromptLives {
-    /// Drawn in the world: its world prompt's stamp.
-    world: HashMap<u32, WorldLife>,
-    /// No world prompt, an interaction option of the action tested at the build: while it stays tested.
-    option: HashSet<u32>,
-    /// Gone: its signal stopped (until the prompt is built again).
+    active: HashMap<u32, Signal>,
     ended: HashSet<u32>,
 }
 
-/// What is known of a `@shown` prompt built with only the base contexts on.
+/// What is known of a `@shown` prompt.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Life {
     /// Its signal says it is on screen.
@@ -718,31 +743,38 @@ enum Life {
 }
 
 impl PromptLives {
-    /// The title built `action`'s prompt: in the world prompt `world` (0 = none), built with only
-    /// the base contexts on or not, its option tested now or not. What signal it lives by now.
+    fn built_widget(&mut self, action: u32, at: usize) -> &'static str {
+        if let Some((id, seen_live)) = widget_state(at) {
+            self.ended.remove(&action);
+            self.active.insert(action, Signal::Widget { at, id, seen_live, pending: 0 });
+            "the widget's prompt id (+0x2ec) and live flag (+0x2f2)"
+        } else {
+            self.active.remove(&action);
+            self.ended.insert(action);
+            "widget unreadable at build"
+        }
+    }
+
+    /// A world stamp applies inside a minigame too. A plain text pass
+    /// must not displace an object already tracking this action.
     fn built(&mut self, action: u32, world: usize, base_only: bool, option_now: bool) -> Option<&'static str> {
         self.ended.remove(&action);
-        if !base_only {
-            // Built inside a minigame's or a menu's context (13/12, family F5: F of LOCKON_NEG built
-            // with the club table 6B0572B8 on held the table's GAME_MENU_EXTRA_OPTION until the table
-            // closed): only the world prompt's own stamp ends it early (it moves while the prompt is
-            // on screen, log 19:53:23-25: the R's stamp stopped 3 frames after its lock-on went off);
-            // the option tested is the base contexts' only. With no world prompt, the contexts' rule
-            // (`shown_while_built`) as before.
-            self.option.remove(&action);
-            if world < 0x1_0000 {
-                self.world.remove(&action);
+        if world >= 0x1_0000 {
+            if matches!(self.active.get(&action), Some(Signal::World(w)) if w.at == world) {
                 return None;
             }
+            self.active.insert(action, Signal::World(WorldLife::new(world)));
+            return Some("the world prompt's frame stamp (+0xc78)");
         }
-        if world >= 0x1_0000 {
-            self.option.remove(&action);
-            if self.world.get(&action).is_none_or(|w| w.at != world) {
-                self.world.insert(action, WorldLife::new(world));
-                return Some("the world prompt's frame stamp (+0xc78)");
+        if matches!(self.active.get(&action), Some(Signal::World(_) | Signal::Widget { .. })) {
+            return None;
+        }
+        if base_only && option_now {
+            if self.active.insert(action, Signal::Interaction).is_none() {
+                return Some("the title's test of its interaction option every frame");
             }
-        } else if option_now && !self.world.contains_key(&action) && self.option.insert(action) {
-            return Some("the title's test of its interaction option every frame");
+        } else {
+            self.active.remove(&action);
         }
         None
     }
@@ -751,17 +783,27 @@ impl PromptLives {
     /// title tested the action's option in the last frames. The prompts gone now, by which signal.
     fn tick(&mut self, stamp: impl Fn(usize) -> Option<u32>, option: impl Fn(u32) -> bool) -> Vec<(u32, &'static str)> {
         let mut gone = Vec::new();
-        self.world.retain(|&action, life| {
-            let alive = life.observe(stamp(life.at));
+        self.active.retain(|&action, signal| {
+            let (alive, reason) = match signal {
+                Signal::World(w) => (w.observe(stamp(w.at)), "the world prompt's frame stamp stopped"),
+                Signal::Widget { at, id, seen_live, pending } => {
+                    let alive = match widget_state(*at) {
+                        Some((current, true)) if current == *id => {
+                            *seen_live = true;
+                            true
+                        }
+                        Some((current, false)) if current == *id && !*seen_live && *pending < WIDGET_START_TICKS => {
+                            *pending += 1;
+                            true
+                        }
+                        _ => false,
+                    };
+                    (alive, "widget hidden, replaced or unreadable")
+                }
+                Signal::Interaction => (option(action), "the title no longer tests its interaction option"),
+            };
             if !alive {
-                gone.push((action, "the world prompt's frame stamp stopped"));
-            }
-            alive
-        });
-        self.option.retain(|&action| {
-            let alive = option(action);
-            if !alive {
-                gone.push((action, "the title no longer tests its interaction option"));
+                gone.push((action, reason));
             }
             alive
         });
@@ -772,7 +814,7 @@ impl PromptLives {
     fn life(&self, action: u32) -> Life {
         if self.ended.contains(&action) {
             Life::Gone
-        } else if self.world.contains_key(&action) || self.option.contains(&action) {
+        } else if self.active.contains_key(&action) {
             Life::On
         } else {
             Life::Unknown
@@ -788,22 +830,21 @@ const PROMPT_WORLD_LINES_MAX: u32 = 40;
 /// count as on screen (`crate::prompticons::option_tested_within`, rule R3's).
 const OPTION_FRAMES: u64 = 3;
 
-/// `crate::promptroute`: the title built a prompt of `action` (a watched one), with the world
-/// prompt `world` (`0x47e480`'s `rcx`, 0 = none) its builder works on now. For a `@shown` action
-/// built with only the base contexts on, the signal it lives by.
-pub(crate) fn note_prompt_world(action: u32, world: usize) {
-    if !PROMPT_SHOWN.lock().unwrap_or_else(|e| e.into_inner()).contains(&action) {
-        return;
-    }
-    let base_only = PROMPT_BUILT_IN.lock().unwrap_or_else(|e| e.into_inner()).get(&action).is_some_and(Vec::is_empty);
-    let option_now = world < 0x1_0000 && crate::prompticons::option_tested_within(action, OPTION_FRAMES);
-    let by = PROMPT_LIVES.lock().unwrap_or_else(|e| e.into_inner()).built(action, world, base_only, option_now);
+/// Only a matching prompt build may change its lifetime.
+fn note_prompt_owner(action: u32, widget: usize, world: usize, base_only: bool) {
+    let by = if widget >= 0x1_0000 {
+        Some(PROMPT_LIVES.lock().unwrap_or_else(|e| e.into_inner()).built_widget(action, widget))
+    } else {
+        let option_now = base_only && world < 0x1_0000 && crate::prompticons::option_tested_within(action, OPTION_FRAMES);
+        PROMPT_LIVES.lock().unwrap_or_else(|e| e.into_inner()).built(action, world, base_only, option_now)
+    };
     if let Some(by) = by
         && PROMPT_WORLD_LINES.fetch_add(1, Ordering::Relaxed) < PROMPT_WORLD_LINES_MAX
     {
         tracing::info!(
             action = format_args!("{action:#010x}"),
             world = format_args!("{world:#x}"),
+            widget = format_args!("{widget:#x}"),
             by,
             "keymap: route by prompt (@shown): it lasts while its own signal holds, and ends for good when it stops"
         );
@@ -813,7 +854,7 @@ pub(crate) fn note_prompt_world(action: u32, world: usize) {
 /// Every mapper update (`crate::nativekbm`'s tick): reads the prompts' signals.
 pub(crate) fn prompt_world_tick() {
     let mut lives = PROMPT_LIVES.lock().unwrap_or_else(|e| e.into_inner());
-    if lives.world.is_empty() && lives.option.is_empty() {
+    if lives.active.is_empty() {
         return;
     }
     let stamp = |at: usize| {
@@ -845,11 +886,16 @@ fn shown_by_life(life: Life, ago: u64, window: u64, built_in: &[u32], on: &[u32]
     }
 }
 
+/// Whether the active prompt itself owns the key until its signal ends.
+pub(crate) fn shown_route(action: u32) -> bool {
+    PROMPT_SHOWN.lock().unwrap_or_else(|e| e.into_inner()).contains(&action)
+}
+
 /// [`prompt_shown_with`] / [`shown_while_built`] with `action`'s rule and the
 /// contexts' times (`crate::contextprobe::context_on_for`).
 fn prompt_shown(action: u32, ago: u64, on: &[u32]) -> bool {
     let on_for = &crate::contextprobe::context_on_for;
-    if PROMPT_SHOWN.lock().unwrap_or_else(|e| e.into_inner()).contains(&action) {
+    if shown_route(action) {
         let built_in = PROMPT_BUILT_IN.lock().unwrap_or_else(|e| e.into_inner()).get(&action).cloned().unwrap_or_default();
         let life = PROMPT_LIVES.lock().unwrap_or_else(|e| e.into_inner()).life(action);
         return shown_by_life(life, ago, *PROMPT_WINDOW, &built_in, on, on_for);
@@ -861,11 +907,11 @@ fn prompt_shown(action: u32, ago: u64, on: &[u32]) -> bool {
 /// `action`'s rule lasts while a context is on (`@ctx=`, `@shown`).
 fn prompt_while(action: u32) -> bool {
     PROMPT_WHILE.lock().unwrap_or_else(|e| e.into_inner()).contains_key(&action)
-        || PROMPT_SHOWN.lock().unwrap_or_else(|e| e.into_inner()).contains(&action)
+        || shown_route(action)
 }
 
 fn prompt_route_of(action: u32) -> Route {
-    Route { not: false, contexts: Vec::new(), prompt: Some(action), state: None }
+    Route { key: None, not: false, contexts: Vec::new(), prompt: Some(action), state: None }
 }
 
 // ---------------------------------------------------------------------------
@@ -929,9 +975,14 @@ pub(crate) fn prompt_watched(action: u32) -> bool {
     PROMPT_RULES.lock().unwrap_or_else(|e| e.into_inner()).contains_key(&action)
 }
 
-/// The title built a prompt of `action` with this text (`crate::promptroute`):
-/// with the rule's marker in it, the prompt is on screen now.
+/// A text-only build reported by the diagnostic prompt probe.
+#[cfg(any(test, feature = "probes"))]
 pub(crate) fn note_prompt(action: u32, text: &str) {
+    note_prompt_from(action, text, (0, 0));
+}
+
+/// Record the build and its owner together only when the rule's marker matches.
+pub(crate) fn note_prompt_from(action: u32, text: &str, (widget, world): (usize, usize)) {
     let rule = PROMPT_RULES.lock().unwrap_or_else(|e| e.into_inner()).get(&action).cloned();
     let ok = rule.as_deref().is_some_and(|marker| marker_matches(marker, text));
     if !ok && rule.as_deref().is_some_and(|m| m.contains("PromptId=")) {
@@ -949,8 +1000,9 @@ pub(crate) fn note_prompt(action: u32, text: &str) {
     }
     if ok {
         let now = now_us();
-        if PROMPT_SHOWN.lock().unwrap_or_else(|e| e.into_inner()).contains(&action) {
+        if shown_route(action) {
             let built_in = build_contexts(&crate::contextprobe::steady_contexts().unwrap_or_default());
+            note_prompt_owner(action, widget, world, built_in.is_empty());
             let before = PROMPT_BUILT_IN.lock().unwrap_or_else(|e| e.into_inner()).insert(action, built_in.clone());
             if before.as_ref() != Some(&built_in) && PROMPT_BUILT_LINES.fetch_add(1, Ordering::Relaxed) < PROMPT_BUILT_LINES_MAX {
                 tracing::info!(
@@ -1192,6 +1244,12 @@ impl RouteMemory {
             return key;
         };
         if pressed {
+            // A repeated key-down after a hold prompt closes still belongs
+            // to the original press. Wheel notches are separate events.
+            let held = cell.load(Ordering::Relaxed);
+            if key < 0x100 && held != 0 {
+                return held;
+            }
             let p = route_param(key, on, prompts);
             cell.store(p, Ordering::Relaxed);
             p
@@ -2632,6 +2690,7 @@ mod tests {
     /// with the device's mouse, and no other row has it; the wheel keeps the up arrow.
     #[test]
     fn weapon_flashlight_is_on_the_side_button() {
+        const KEY_H: u32 = 0x48;
         const MOUSE_EXTRABTN1: u32 = 0x1003;
         const KEY_UP: u32 = 0x26;
         const WEAPON_CONTEXT: u32 = 0xad99_af6e;
@@ -2641,10 +2700,11 @@ mod tests {
         let find = |id: &str| bindings.iter().find(|b| b.id == id).unwrap_or_else(|| panic!("{id} in the table"));
         let light = find("INPUT_WEAPON_SPECIAL");
         assert_eq!(light.action_hash, 0x7339_01f3);
-        assert_eq!(light.keys, [Some(MOUSE_EXTRABTN1), None]);
+        assert_eq!(light.keys, [Some(KEY_H), Some(MOUSE_EXTRABTN1)]);
         assert_eq!(light.pad, "PAD_LUP");
         assert_eq!(light.own_contexts, vec![WEAPON_CONTEXT]);
         assert!(light.route.is_none() && light.prompt_route.is_none(), "on wherever the title lets the action on");
+        assert_eq!(slot_params(light, Some(KEY_H), true), vec![KEY_H]);
         assert_eq!(slot_params(light, Some(MOUSE_EXTRABTN1), true), vec![MOUSE_EXTRABTN1]);
         assert!(slot_params(light, Some(MOUSE_EXTRABTN1), false).is_empty(), "no mapping without the device's mouse");
         assert_eq!(route_param_with(MOUSE_EXTRABTN1, &[ON_FOOT, WEAPON_CONTEXT], &[], 0), MOUSE_EXTRABTN1);
@@ -2703,6 +2763,88 @@ mod tests {
             }
         }
         assert!(shared.is_empty(), "script actions of one context on one mouse button: {shared:?}");
+    }
+
+    #[test]
+    fn hold_r_follows_the_widget_until_release() {
+        const POS: u32 = joaat("INPUT_INTERACT_LOCKON_POS");
+        const R: u32 = b'R' as u32;
+        let (bindings, _) = parse_default(DEFAULT_TSV);
+        register_routes(&bindings);
+        let confirm = bindings.iter().find(|b| b.action_hash == POS).unwrap();
+        let alias = slot_param(confirm, Some(R), true);
+        assert!(is_alias(alias));
+        let mut widget = [0u8; 0x2f8];
+        widget[WIDGET_ID..WIDGET_ID + 4].copy_from_slice(&42u32.to_le_bytes());
+        let at = widget.as_ptr() as usize;
+        // 0xb1e8d0 sets the live byte after the token lookup.
+        note_prompt_from(POS, "Confirm", (at, 0));
+        prompt_world_tick(); // another thread, before 0xb1ea80 returns
+        assert_eq!(prompt_alias_on_screen(POS), Some(alias));
+        widget[WIDGET_LIVE] = 1;
+        for _ in 0..8 {
+            prompt_world_tick();
+        }
+        let memory = RouteMemory::new();
+        let old = [(POS, PROMPT_WINDOW_US + 1_000_000)];
+        assert_eq!(prompt_alias_on_screen(POS), Some(alias));
+        assert_eq!(memory.param(R, true, &[ON_FOOT], &old), alias);
+        assert_eq!(larp_game::prompts::native_label(alias), Some("R"));
+        widget[WIDGET_LIVE] = 0;
+        prompt_world_tick();
+        assert_eq!(prompt_alias_on_screen(POS), None);
+        assert_eq!(memory.param(R, true, &[ON_FOOT], &[]), alias, "repeat while held");
+        assert_eq!(memory.param(R, false, &[ON_FOOT], &[]), alias);
+        assert_ne!(memory.param(R, true, &[ON_FOOT], &[(POS, 0)]), alias, "even inside the window");
+        // Reused while live, with no intervening tick observing a clear.
+        widget[WIDGET_LIVE] = 1;
+        prompt_world_tick();
+        assert_eq!(prompt_alias_on_screen(POS), None);
+        note_prompt_from(POS, "Confirm", (at, 0));
+        assert_eq!(prompt_alias_on_screen(POS), Some(alias));
+        widget[WIDGET_ID] = 43;
+        prompt_world_tick();
+        assert_eq!(prompt_alias_on_screen(POS), None);
+        std::hint::black_box(&widget);
+        PROMPTS_SEEN.lock().unwrap().remove(&POS);
+        PROMPT_BUILT_IN.lock().unwrap().remove(&POS);
+        PROMPT_LIVES.lock().unwrap().ended.remove(&POS);
+    }
+
+    #[test]
+    fn widget_start_grace_is_bounded_and_only_for_the_same_id() {
+        let mut lives = PromptLives::default();
+        let mut widget = [0u8; 0x2f8];
+        let at = widget.as_ptr() as usize;
+        lives.built_widget(1, at);
+        for _ in 0..WIDGET_START_TICKS {
+            assert!(lives.tick(|_| None, |_| false).is_empty());
+        }
+        assert_eq!(lives.tick(|_| None, |_| false).len(), 1);
+        assert_eq!(lives.life(1), Life::Gone);
+        lives.built_widget(1, at);
+        widget[WIDGET_ID] = 2;
+        assert_eq!(lives.tick(|_| None, |_| false).len(), 1);
+        std::hint::black_box(&widget);
+    }
+
+    #[test]
+    fn widget_replaces_a_previous_signal_and_ends_even_inside_a_context() {
+        let mut lives = PromptLives::default();
+        let mut widget = [0u8; 0x2f8];
+        widget[WIDGET_LIVE] = 1;
+        let pos = joaat("INPUT_INTERACT_LOCKON_POS");
+        lives.built(pos, 0x1_0000, true, false);
+        lives.built_widget(pos, widget.as_ptr() as usize);
+        lives.built(pos, 0, false, true); // a text pass of the same prompt
+        assert!(lives.tick(|_| None, |_| false).is_empty());
+        assert_eq!(lives.life(pos), Life::On);
+        widget[WIDGET_LIVE] = 0;
+        assert_eq!(lives.tick(|_| Some(1), |_| true).len(), 1);
+        assert!(!shown_by_life(lives.life(pos), 0, PROMPT_WINDOW_US, &[1], &[1], &|_| Some(100)));
+        std::hint::black_box(&widget);
+        lives.built_widget(pos, usize::MAX);
+        assert_eq!(lives.life(pos), Life::Gone);
     }
 
     /// "Try again (R)" in the safe drill (13/12): the prompt of `INTERACT_LOCKON_POS` built once
@@ -3307,7 +3449,8 @@ mod tests {
         assert_eq!(route_param(KEY_F, &[ON_FOOT], &[(TRUNK_X, 0)]), to_trunk_x);
         assert_eq!(route_param(KEY_F, &[ON_FOOT], &[]), KEY_F, "no prompt: the table's own (enter the vehicle)");
         assert_eq!(route_param(KEY_F, &[ON_FOOT], &[(BOOT, PROMPT_WINDOW_US + 1)]), KEY_F, "a prompt too old");
-        assert_eq!(route_param(KEY_F, &[ON_FOOT], &[(BOOT, 10_000), (TRUNK_X, 20_000)]), KEY_F, "two prompts: the table's own");
+        assert_eq!(route_param(KEY_F, &[ON_FOOT], &[(BOOT, 10_000), (TRUNK_X, 20_000)]), to_trunk_x, "@shown prompt wins over 250ms prompt");
+        assert_eq!(route_param(KEY_F, &[ON_FOOT], &[(TRUNK_X, 20_000), (joaat("INPUT_SHOP_SPECIAL"), 20_000)]), KEY_F, "two @shown prompts: the table's own");
         assert_eq!(route_param(KEY_F, &[ON_FOOT], &[(0x1234_5678, 0)]), KEY_F, "a prompt of another action");
         // exclusive: entering the vehicle (F, no route) is not on the prompt aliases
         let enter = slot_params(find("INPUT_ENTER"), Some(KEY_F), true);
@@ -3382,16 +3525,19 @@ mod tests {
         assert_eq!(memory.param(KEY_F, false, &[ON_FOOT], &[(BOOT, 0)]), KEY_F, "a prompt came up with F held");
     }
 
-    /// A prompt is noted only with the rule's marker in its text.
+    /// A prompt with a marker is noted only with the rule's marker in its text; `@shown` notes any build.
     #[test]
     fn prompt_noted_only_with_its_marker() {
         let (bindings, _) = parse_default(DEFAULT_TSV);
         register_routes(&bindings);
+        assert!(prompt_watched(BOOT));
         assert!(prompt_watched(TRUNK_X));
         assert!(!prompt_watched(0x1234_5678));
+        note_prompt(BOOT, "Esvaziar porta-malas");
+        assert!(prompts_seen().iter().all(|&(a, _)| a != BOOT), "no marker: not on screen");
+        note_prompt(BOOT, "~BLIP_STYLE_VEHICLE_STAT_ALM_ON~~s~  Arrombar");
+        assert!(prompts_seen().iter().any(|&(a, ago)| a == BOOT && ago < PROMPT_WINDOW_US));
         note_prompt(TRUNK_X, "Esvaziar porta-malas");
-        assert!(prompts_seen().iter().all(|&(a, _)| a != TRUNK_X), "no marker: not on screen");
-        note_prompt(TRUNK_X, "~BLIP_STYLE_VEHICLE_STAT_ALM_ON~~s~  Arrombar");
         assert!(prompts_seen().iter().any(|&(a, ago)| a == TRUNK_X && ago < PROMPT_WINDOW_US));
     }
 
@@ -3633,16 +3779,17 @@ mod tests {
             (0xE5..=0xE7, "VK_PROCESSKEY (the IME), OEM, VK_PACKET (Unicode input): sent"),
             (0xF0..=0xF5, "OEM specific: the Japanese keyboards' keys (the title's KEY_RAGE_EXTRA1..4)"),
         ];
-        assert_eq!(ALIAS_CODES.len(), 24);
+        assert_eq!(ALIAS_CODES.len(), 32);
         assert_eq!(ALIAS_CODES[..9], [0x97, 0x98, 0x99, 0x9a, 0x9b, 0x9c, 0x9d, 0x9e, 0x9f]);
         // Windows' table: "Unassigned" (0x97..=0x9F, 0x0E..=0x0F),
         // "Undefined" (0x3A..=0x40), "Reserved" (0x5E, 0xB8..=0xB9, 0xE0,
-        // 0xFC VK_NONAME), "OEM specific" 0xE9 (VK_OEM_RESET, Nokia/Ericsson).
+        // 0xFC VK_NONAME), "OEM specific" 0xE3..=0xE4, 0xE9..=0xEF (Nokia/Ericsson).
         let unused = |p: u32| {
             (0x97..=0x9F).contains(&p)
                 || (0x3A..=0x40).contains(&p)
                 || (0x0E..=0x0F).contains(&p)
-                || [0x5E, 0xB8, 0xB9, 0xE0, 0xFC, 0xE9].contains(&p)
+                || (0xE9..=0xEF).contains(&p)
+                || [0x5E, 0xB8, 0xB9, 0xE0, 0xFC, 0xE3, 0xE4].contains(&p)
         };
         for (i, &p) in ALIAS_CODES.iter().enumerate() {
             assert!(p < 0x100 && p != KEY_ESCAPE && p != KEY_ESC_GAME, "{p:#x}");
