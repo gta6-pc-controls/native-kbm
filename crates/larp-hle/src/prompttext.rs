@@ -527,7 +527,9 @@ unsafe extern "C" fn token_icons_hook(
     let original = ORIGINAL_TOKEN_ICONS.load(Ordering::Acquire);
     // SAFETY: the detour stored the copy before the hook could be reached; the title's arguments, all nine forwarded.
     let r = unsafe {
-        std::mem::transmute::<usize, NineFn>(original)(this, name, len, list, a5, a6, a7, a8, a9)
+        crate::carryprobe::call_with_carry_token(name, len, list, |n, l| {
+            std::mem::transmute::<usize, NineFn>(original)(this, n, l, list, a5, a6, a7, a8, a9)
+        })
     };
     // SAFETY: `list` is this call's list (title stack), alive for the call.
     unsafe { crate::keymapscreen::note_resolved_list(list) };

@@ -1228,7 +1228,10 @@ pub unsafe fn install(base: usize) {
         ("3000fd4 (action reader refs)", READER_REF, &READER_REF_CODE),
         ("36ac1b0 (look handle refs)", LOOK_REF, &LOOK_REF_CODE),
     ];
-    if let Some(&(what, rva, _)) = checks.iter().find(|&&(_, rva, code)| !bytes_match(base, rva, code)) {
+    if let Some(&(what, rva, _)) = checks.iter().find(|&&(_, rva, code)| {
+        !bytes_match(base, rva, code)
+            && !(rva == ACTION_VALUE && crate::carryprobe::value_get_verified(base))
+    }) {
         tracing::warn!(
             at = format_args!("{:#x}", PREFERRED + rva),
             function = what,

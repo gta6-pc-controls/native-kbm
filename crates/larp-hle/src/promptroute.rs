@@ -139,7 +139,12 @@ unsafe extern "C" fn action_token_hook(records: usize, user_now: usize, out: *mu
             0 => WORLD.with(Cell::get),
             prompt => prompt,
         };
-        crate::carryprobe::note_prompt_token(hash, active_prompt, OWNER.with(Cell::get), &prompt_text_now());
+        let text = prompt_text_now();
+        crate::carryprobe::note_prompt_token(hash, active_prompt, OWNER.with(Cell::get), &text);
+        if let Some(carry_hash) = crate::carryprobe::rewrite_prompt_token(hash, &text) {
+            // SAFETY: `out` is the builder's writable hash slot; only the `"扛起"` prompt's display token changes.
+            unsafe { out.write_unaligned(carry_hash) };
+        }
     }
     if let Some(action) = crate::keymapscreen::footer_action(hash, || {
         if OWNER.with(Cell::get).1 != 0 {

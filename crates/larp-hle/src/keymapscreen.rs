@@ -2356,7 +2356,9 @@ unsafe extern "C" fn token_icons_hook(
     let original = ORIGINAL_TOKEN_ICONS.load(Ordering::Acquire);
     // SAFETY: the detour stored the copy before the hook could be reached; the title's arguments, all nine forwarded.
     let r = unsafe {
-        std::mem::transmute::<usize, NineFn>(original)(this, name, len, list, a5, a6, a7, a8, a9)
+        crate::carryprobe::call_with_carry_token(name, len, list, |n, l| {
+            std::mem::transmute::<usize, NineFn>(original)(this, n, l, list, a5, a6, a7, a8, a9)
+        })
     };
     // SAFETY: `list` is this call's list (title stack), alive for the call.
     unsafe { note_resolved_list(list) };
@@ -2603,12 +2605,14 @@ unsafe extern "C" fn icon_draw_hook(
                     i,
                 );
             }
-            carry_swapped = crate::carryprobe::override_hold_icon(&mut copy, e);
+            carry_swapped = crate::carryprobe::override_hold_icon(list, &mut copy, e);
             let framed_now = framed(e);
             if ring_on {
                 ringed = ring_list(&mut copy, larp_game::prompts::ring_icon);
             }
             note_ring(framed_now, &before, &list_icons(&copy), copy[ICON_LIST_FLAGS], [e, f, g, h, i]);
+        } else {
+            crate::carryprobe::clear_carry_draw_list();
         }
         // The list the title gets when K3 leaves it.
         let kept = if ringed || carry_swapped { copy.as_ptr() as usize } else { list };
@@ -6167,6 +6171,7 @@ pub unsafe fn install(base: usize) {
     // registers nothing.
     let on = mode == Mode::On;
     ACTIVE.store(true, Ordering::Release);
+    crate::carryprobe::mark_icon_hooks_ready();
     tracing::info!(
         mode = ?mode,
         cells = on && *CELLS && mnk,

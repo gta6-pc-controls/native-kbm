@@ -838,7 +838,10 @@ pub unsafe fn install(base: usize) {
         ("5091ff0 (source map)", SOURCE_FIND, &SOURCE_FIND_CODE),
         ("41cb7a0 (a slot's top context)", CONTEXT_TOP, &CONTEXT_TOP_CODE),
     ];
-    if let Some(&(what, rva, _)) = checks.iter().find(|&&(_, rva, code)| !bytes_match(base, rva, code)) {
+    if let Some(&(what, rva, _)) = checks.iter().find(|&&(_, rva, code)| {
+        !bytes_match(base, rva, code)
+            && !(rva == VALUE_GET && crate::carryprobe::value_get_verified(base))
+    }) {
         tracing::warn!(
             at = format_args!("{:#x}", PREFERRED + rva),
             function = what,

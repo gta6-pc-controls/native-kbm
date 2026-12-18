@@ -15,6 +15,10 @@ use std::time::Instant;
 
 const PREFERRED: usize = 0x1_4000_0000;
 const TARGET_HASH: u32 = 0xf2bb_78bb;
+/// Temporary display-only hash written by `promptroute::action_token_hook` when building the
+/// "扛起" / "Carry" world prompt, rewritten back to `TARGET_HASH` inside `0x1d87150`
+/// (`token_icons_hook`) so only that exact prompt's hold `E` icon is swapped to `R`.
+const CARRY_TOKEN_HASH: u32 = 0xf2bb_78ba;
 const TARGET_KEY_ICON: u32 = 0x145;
 const TARGET_RING_ICON: u32 = 0x445;
 const REPLACE_KEY_ICON: u32 = 0x152;
@@ -96,6 +100,8 @@ static REMAP_ON: LazyLock<bool> = LazyLock::new(|| {
     larp_core::switch::tri("LARP_CARRY_ON_R").unwrap_or_else(crate::keymap::requested)
 });
 static INSTALLED: AtomicBool = AtomicBool::new(false);
+static ICON_HOOKS_READY: AtomicBool = AtomicBool::new(false);
+static VALUE_GET_VERIFIED_BASE: AtomicUsize = AtomicUsize::new(0);
 static BASE: AtomicUsize = AtomicUsize::new(0);
 static IMAGE_SIZE: AtomicUsize = AtomicUsize::new(0);
 
@@ -135,6 +141,7 @@ const MAX_REMAP_LOG_LINES: u64 = 48;
 thread_local! {
     static IN_CARRY_READ: Cell<u32> = const { Cell::new(0) };
     static CURRENT_WORLD: Cell<usize> = const { Cell::new(0) };
+    static CARRY_DRAW_LIST: Cell<usize> = const { Cell::new(0) };
 }
 
 fn trace_enabled() -> bool {
@@ -224,11 +231,88 @@ pub(crate) fn on_focus_lost() {
     R_SUPPRESSED_DOWN.store(false, Ordering::Release);
 }
 
+/// Marks `0x1d87150` + `0x2a52d80` icon hooks active so `action_token_hook` can safely tag carry tokens.
+pub(crate) fn mark_icon_hooks_ready() {
+    ICON_HOOKS_READY.store(true, Ordering::Release);
+}
+
+/// Returns `true` if `carryprobe::install` already verified the stock `0x4db8640` prologue on `base`
+/// before placing its detour, preventing install-order breakage if `mouselook`/`actionprobe` run later.
+pub fn value_get_verified(base: usize) -> bool {
+    base != 0 && VALUE_GET_VERIFIED_BASE.load(Ordering::Acquire) == base
+}
+
+/// Returns `CARRY_TOKEN_HASH` when building the display token for a "扛起"/"Carry" `0xF2BB78BB`
+/// prompt so `0x1d87150` can tag only its resulting icon list for `override_hold_icon`.
+pub(crate) fn rewrite_prompt_token(hash: u32, text: &str) -> Option<u32> {
+    if !remap_active() || !ICON_HOOKS_READY.load(Ordering::Acquire) || hash != TARGET_HASH {
+        return None;
+    }
+    let is_carry = if text.trim().is_empty() {
+        IN_CARRY_READ.with(Cell::get) > 0
+    } else {
+        is_carry_label(text)
+    };
+    is_carry.then_some(CARRY_TOKEN_HASH)
+}
+
+fn rewrite_carry_token_bytes(bytes: &[u8]) -> Option<[u8; 65]> {
+    if bytes.len() > 64 {
+        return None;
+    }
+    let after_prefix = bytes.get(..8).filter(|p| p.eq_ignore_ascii_case(b"INPUTHC_")).map(|_| &bytes[8..])?;
+    let hex = if after_prefix.len() >= 2 && after_prefix[..2].eq_ignore_ascii_case(b"0x") {
+        &after_prefix[2..]
+    } else {
+        after_prefix
+    };
+    if !hex.eq_ignore_ascii_case(b"f2bb78ba") {
+        return None;
+    }
+    let mut buf = [0u8; 65];
+    buf[..bytes.len()].copy_from_slice(bytes);
+    let last = bytes.len() - 1;
+    buf[last] = if buf[last].is_ascii_uppercase() { b'B' } else { b'b' };
+    Some(buf)
+}
+
+/// Wraps `0x1d87150` (`token_icons_hook`): clears any stale carry draw mark, rewrites a temporary
+/// `INPUTHC_[0x]f2bb78ba` carry token back to `f2bb78bb` for native lookup, and marks `list` for
+/// the immediately following `0x2a52d80` (`override_hold_icon`) call on this thread.
+///
+/// # Safety
+/// `name` and `len` are the live token name slice passed to `0x1d87150` on this UI thread.
+pub(crate) unsafe fn call_with_carry_token<R>(
+    name: usize,
+    len: usize,
+    list: usize,
+    call: impl FnOnce(usize, usize) -> R,
+) -> R {
+    CARRY_DRAW_LIST.with(|c| c.set(0));
+    if remap_active() && name >= 0x1_0000 && list != 0 && (16..=64).contains(&len) {
+        let mut raw = [0u8; 64];
+        // SAFETY: guarded copy of the token's `len` ASCII bytes (`<= 64`).
+        if unsafe { crate::memcheck::read_bytes(name, &mut raw[..len]) }
+            && let Some(buf) = rewrite_carry_token_bytes(&raw[..len])
+        {
+            let ret = call(buf.as_ptr() as usize, len);
+            CARRY_DRAW_LIST.with(|c| c.set(list));
+            return ret;
+        }
+    }
+    call(name, len)
+}
+
+pub(crate) fn clear_carry_draw_list() {
+    CARRY_DRAW_LIST.with(|c| c.set(0));
+}
+
 /// Called from `keymapscreen::icon_draw_hook` (`0x2a52d80`) right after logging native icons.
-/// When `LARP_CARRY_ON_R=1` and a carry prompt was recently built/active, rewrites the single
-/// hold-framed `KEY_E` icon (`0x145` / `0x445`) into `KEY_R` (`0x152` / `0x452`).
-pub(crate) fn override_hold_icon(list_copy: &mut [u8], hold_arg5: u8) -> bool {
-    if !remap_active() || hold_arg5 == 0 || !carry_prompt_recent() || list_copy.len() < 0x30 {
+/// When `LARP_CARRY_ON_R=1` and `list_ptr` matches the `list` just resolved for the "扛起" carry
+/// prompt token in `0x1d87150`, rewrites the hold-framed `KEY_E` icon (`0x145` / `0x445`) to `KEY_R` (`0x152` / `0x452`).
+pub(crate) fn override_hold_icon(list_ptr: usize, list_copy: &mut [u8], hold_arg5: u8) -> bool {
+    let marked_list = CARRY_DRAW_LIST.with(|c| c.replace(0));
+    if !remap_active() || hold_arg5 == 0 || list_ptr == 0 || marked_list != list_ptr || list_copy.len() < 0x30 {
         return false;
     }
     let count = u32::from_le_bytes(list_copy[0x18..0x1c].try_into().unwrap_or_default());
@@ -1158,6 +1242,7 @@ pub unsafe fn install(base: usize) {
     }
     BASE.store(base, Ordering::Release);
     IMAGE_SIZE.store(size, Ordering::Release);
+    VALUE_GET_VERIFIED_BASE.store(base, Ordering::Release);
 
     // SAFETY: verified entry prologues are clean instructions without branches or RIP operands.
     let hooks: [(&str, usize, &[u8], usize, &AtomicUsize); 8] = [
@@ -1212,9 +1297,45 @@ mod tests {
         list[0x18..0x1c].copy_from_slice(&1u32.to_le_bytes());
         list[0x2c] = 0x09;
 
-        // Without LARP_CARRY_ON_R (env not set in test), or if hold_arg5 == 0, untouched.
-        assert!(!override_hold_icon(&mut list, 0));
+        // Without LARP_CARRY_ON_R (env not set in test), or if hold_arg5 == 0, or unmarked list, untouched.
+        let list_addr = list.as_ptr() as usize;
+        CARRY_DRAW_LIST.with(|c| c.set(list_addr));
+        assert!(!override_hold_icon(list_addr, &mut list, 0));
         assert_eq!(u32::from_le_bytes(list[0..4].try_into().unwrap()), TARGET_KEY_ICON);
+    }
+
+    #[test]
+    fn carry_token_bytes_rewrite_preserves_prefix_and_case() {
+        let lower = rewrite_carry_token_bytes(b"INPUTHC_0xf2bb78ba").expect("0x lower");
+        assert_eq!(&lower[..18], b"INPUTHC_0xf2bb78bb");
+        assert_eq!(lower[18], 0);
+
+        let upper = rewrite_carry_token_bytes(b"INPUTHC_F2BB78BA").expect("upper no 0x");
+        assert_eq!(&upper[..16], b"INPUTHC_F2BB78BB");
+        assert_eq!(upper[16], 0);
+
+        assert!(rewrite_carry_token_bytes(b"INPUTHC_0xf2bb78bb").is_none());
+        assert!(rewrite_carry_token_bytes(b"INPUT_LOOT3").is_none());
+        assert!(rewrite_carry_token_bytes(b"INPUTHC_f2bb78ba_extra").is_none());
+    }
+
+    #[test]
+    fn hold_icon_swap_ignores_other_lists_even_while_carry_window_active() {
+        INSTALLED.store(true, Ordering::Release);
+        CARRY_SEEN_US.store(now_us(), Ordering::Release);
+
+        let mut other_list = [0u8; 0x30];
+        other_list[0..4].copy_from_slice(&TARGET_KEY_ICON.to_le_bytes());
+        other_list[0x18..0x1c].copy_from_slice(&1u32.to_le_bytes());
+        other_list[0x2c] = 0x09;
+
+        let carry_addr = 0xdead_beef_usize;
+        CARRY_DRAW_LIST.with(|c| c.set(carry_addr));
+        let other_addr = other_list.as_ptr() as usize;
+        assert!(!override_hold_icon(other_addr, &mut other_list, 1));
+        assert_eq!(u32::from_le_bytes(other_list[0..4].try_into().unwrap()), TARGET_KEY_ICON);
+        // Tag was consumed on draw so a subsequent draw cannot inherit a stale mark.
+        assert_eq!(CARRY_DRAW_LIST.with(Cell::get), 0);
     }
 
     #[test]
