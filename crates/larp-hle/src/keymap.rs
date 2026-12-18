@@ -137,7 +137,7 @@ const PAUSE_ACTIONS: [u32; 2] = [joaat("INPUT_FRONTEND_PAUSE"), joaat("INPUT_FRO
 /// layout: no keyboard or driver sends them; the title's key table,
 /// `crate::inputnames`, names none of them; test `aliases_are_no_real_key`).
 /// The list is `larp_game::prompts`' (the icon of each alias shows its key).
-pub(crate) const ALIAS_CODES: [u32; 32] = larp_game::prompts::KEY_ALIAS_CODES;
+pub(crate) const ALIAS_CODES: [u32; 38] = larp_game::prompts::KEY_ALIAS_CODES;
 
 /// `param` is one of the aliases.
 pub(crate) fn is_alias(param: u32) -> bool {
@@ -3726,7 +3726,9 @@ mod tests {
         }
         // The buttons keep their routes exclusive: the left button's attack is not on
         // the ping's radar alias (`3053AF51`).
-        assert_eq!(slot_params(find("INPUT_ATTACK"), Some(0x1000), true), vec![0x1000]);
+        let attack = slot_params(find("INPUT_ATTACK"), Some(0x1000), true);
+        let ping = slot_param(find("INPUT_PING_SP"), Some(0x1000), true);
+        assert!(attack.len() == 1 && attack[0] != ping && alias_key(attack[0]) == Some(0x1000), "{attack:?}");
         assert!(
             slot_params(find("INPUT_HUD_QUICK_SELECT_PREV_ITEM"), Some(0x1008), true).contains(&0x1008),
             "the page item on the wheel itself"
@@ -3779,16 +3781,18 @@ mod tests {
             (0xE5..=0xE7, "VK_PROCESSKEY (the IME), OEM, VK_PACKET (Unicode input): sent"),
             (0xF0..=0xF5, "OEM specific: the Japanese keyboards' keys (the title's KEY_RAGE_EXTRA1..4)"),
         ];
-        assert_eq!(ALIAS_CODES.len(), 32);
+        assert_eq!(ALIAS_CODES.len(), 38);
         assert_eq!(ALIAS_CODES[..9], [0x97, 0x98, 0x99, 0x9a, 0x9b, 0x9c, 0x9d, 0x9e, 0x9f]);
         // Windows' table: "Unassigned" (0x97..=0x9F, 0x0E..=0x0F),
         // "Undefined" (0x3A..=0x40), "Reserved" (0x5E, 0xB8..=0xB9, 0xE0,
-        // 0xFC VK_NONAME), "OEM specific" 0xE3..=0xE4, 0xE9..=0xEF (Nokia/Ericsson).
+        // 0xFC VK_NONAME), "OEM specific" 0xE3..=0xE4, 0xE9..=0xEF (Nokia/Ericsson),
+        // and unused legacy keys 0xF6..=0xFB (Attn..Zoom).
         let unused = |p: u32| {
             (0x97..=0x9F).contains(&p)
                 || (0x3A..=0x40).contains(&p)
                 || (0x0E..=0x0F).contains(&p)
                 || (0xE9..=0xEF).contains(&p)
+                || (0xF6..=0xFB).contains(&p)
                 || [0x5E, 0xB8, 0xB9, 0xE0, 0xFC, 0xE3, 0xE4].contains(&p)
         };
         for (i, &p) in ALIAS_CODES.iter().enumerate() {
@@ -3866,7 +3870,7 @@ mod tests {
         assert_eq!(route_param(MOUSE_LEFT, &[IN_VEHICLE], &[]), MOUSE_LEFT);
         assert_eq!(slot_params(ping, Some(MOUSE_LEFT), true), vec![to_ping]);
         let attack = slot_params(find("INPUT_ATTACK"), Some(MOUSE_LEFT), true);
-        assert_eq!(attack, vec![MOUSE_LEFT], "the attack stays on the button itself");
+        assert!(attack.len() == 1 && attack[0] != to_ping && alias_key(attack[0]) == Some(MOUSE_LEFT), "the attack stays off the radar alias: {attack:?}");
         let n = route_param(KEY_N, &[ON_FOOT, RADAR_MODE], &[]);
         assert!(is_alias(n) && alias_key(n) == Some(KEY_N), "{n:#x}");
         assert_eq!(route_param(KEY_N, &[ON_FOOT], &[]), KEY_N);

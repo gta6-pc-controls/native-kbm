@@ -101,10 +101,12 @@ unsafe extern "C" fn prompt_text_hook(prompt: usize, a2: usize, a3: usize, a4: u
 unsafe extern "C" fn world_prompt_hook(world: usize, prompt: usize, a3: usize, a4: usize) {
     let before = WORLD.with(|p| p.replace(prompt));
     let owner = OWNER.with(|o| o.replace((0, world)));
+    let carry_token = crate::carryprobe::enter_world_prompt(world, prompt);
     let original = ORIGINAL_WORLD_PROMPT.load(Ordering::Acquire);
     // SAFETY: the detour stored the copy before the hook could be reached;
     // the title's arguments (the 4th register is passed through unread).
     unsafe { std::mem::transmute::<usize, PromptTextFn>(original)(world, prompt, a3, a4) };
+    crate::carryprobe::exit_world_prompt(carry_token);
     WORLD.with(|p| p.set(before));
     OWNER.with(|o| o.set(owner));
 }
@@ -132,6 +134,13 @@ unsafe extern "C" fn action_token_hook(records: usize, user_now: usize, out: *mu
     }
     // SAFETY: the title's out slot, just written.
     let hash = unsafe { out.read_unaligned() };
+    if crate::carryprobe::any_on() {
+        let active_prompt = match PROMPT.with(Cell::get) {
+            0 => WORLD.with(Cell::get),
+            prompt => prompt,
+        };
+        crate::carryprobe::note_prompt_token(hash, active_prompt, OWNER.with(Cell::get), &prompt_text_now());
+    }
     if let Some(action) = crate::keymapscreen::footer_action(hash, || {
         if OWNER.with(Cell::get).1 != 0 {
             return None;

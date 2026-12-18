@@ -33,6 +33,7 @@ pub mod fov;
 mod host;
 #[cfg(any(test, feature = "probes"))]
 pub mod actionprobe;
+pub mod carryprobe;
 pub mod lastinput;
 pub mod input_gates;
 pub mod mousehook;

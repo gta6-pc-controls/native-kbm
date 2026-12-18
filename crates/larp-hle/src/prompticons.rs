@@ -1639,6 +1639,10 @@ unsafe extern "C" fn pair_icons_hook(id: u32, user: u32, list: usize, flag: u32)
     // the title's arguments.
     original_called();
     let given = unsafe { std::mem::transmute::<usize, PairIconsFn>(ORIGINAL_PAIR_ICONS.load(Ordering::Acquire))(id, user, list, flag) };
+    #[cfg(feature = "probes")]
+    if crate::carryprobe::active() {
+        crate::carryprobe::note_pair_icons((id & 0xffff) as u16, (user & 0xff) as u8, list, flag);
+    }
     ACTION.with(|a| a.set(before));
     given
 }
@@ -1682,6 +1686,12 @@ unsafe extern "C" fn first_binding_from(manager: usize, out: usize, key: usize, 
             }
             // The title's `{u16 id, u8 user}`, read as `0x50c420` reads it
             // (through `crate::memcheck`); read only.
+            #[cfg(feature = "probes")]
+            if crate::carryprobe::active() && key >= 0x1_0000 {
+                if let Some((id, user)) = read_pair(key) {
+                    crate::carryprobe::note_first_binding(rva, id, user, reader);
+                }
+            }
             let pair = if (icon || reader) && key >= 0x1_0000 && keyboard_in_use() { read_pair(key) } else { None };
             if let Some((id, user)) = pair {
                 ARMED.with(|a| a.set(Some(Armed { id, user, caller: rva, icon })));

@@ -338,6 +338,11 @@ pub fn run(
     #[cfg(any(feature = "diagnostics", feature = "input-probes"))]
     // SAFETY: the mapped title image; no title thread runs yet.
     unsafe { larp_hle::actionprobe::install(image.base()) };
+    // Splits hold "扛起" (`0xF2BB78BB` carry prompt) onto `KEY_R` while leaving
+    // tap "搜刮" on `KEY_E` (`LARP_CARRY_ON_R`; `LARP_CARRY_TRACE=1` in `probes`
+    // builds); installed after `mouselook` and `actionprobe`.
+    // SAFETY: the mapped title image; no title thread runs yet.
+    unsafe { larp_hle::carryprobe::install(image.base()) };
     // The prompts on screen for the key table's routes by prompt (only when
     // the table has one, with `LARP_NATIVE_KEYMAP=1`; build 1.0.2.1 only),
     // before the title runs.

@@ -2590,8 +2590,20 @@ unsafe extern "C" fn icon_draw_hook(
         // The title's round ring around the icon: our key caps round.
         let mut ringed = false;
         let ring_on = have && framed(e) && *MODE == Mode::On && *RING_ROUND;
+        let mut carry_swapped = false;
         if have && *MODE != Mode::Off {
             let before = list_icons(&copy);
+            #[cfg(feature = "probes")]
+            if crate::carryprobe::active() {
+                crate::carryprobe::note_icon_draw(
+                    list,
+                    before.first().copied().unwrap_or(0),
+                    copy[ICON_LIST_FLAGS],
+                    e,
+                    i,
+                );
+            }
+            carry_swapped = crate::carryprobe::override_hold_icon(&mut copy, e);
             let framed_now = framed(e);
             if ring_on {
                 ringed = ring_list(&mut copy, larp_game::prompts::ring_icon);
@@ -2599,7 +2611,7 @@ unsafe extern "C" fn icon_draw_hook(
             note_ring(framed_now, &before, &list_icons(&copy), copy[ICON_LIST_FLAGS], [e, f, g, h, i]);
         }
         // The list the title gets when K3 leaves it.
-        let kept = if ringed { copy.as_ptr() as usize } else { list };
+        let kept = if ringed || carry_swapped { copy.as_ptr() as usize } else { list };
         if !have || u32::from_le_bytes(copy[ICON_LIST_COUNT..ICON_LIST_COUNT + 4].try_into().unwrap_or_default()) != 1 {
             return finish(kept);
         }

@@ -445,6 +445,7 @@ fn release_if_asked(device: usize) {
         )
     };
     INJECTING.store(true, Ordering::Relaxed);
+    crate::carryprobe::on_focus_lost();
     let keys = keys_of(std::array::from_fn(|i| HELD[i].load(Ordering::Relaxed)));
     for &vk in &keys {
         // SAFETY: the title's sender with its device, in the device's update.
@@ -560,6 +561,7 @@ unsafe extern "C" fn tick_hook() {
     }
     // The `@shown` routes built on foot end with their world prompt's frame stamp.
     crate::keymap::prompt_world_tick();
+    crate::carryprobe::tick();
     // The prompt life probe (`input-probes` builds, `LARP_PROMPT_LIFE_PROBE=1`).
     #[cfg(feature = "probes")]
     if crate::promptlife::active() {
@@ -1329,6 +1331,9 @@ unsafe extern "C" fn kbm_listener(context: usize, event: *const Event) {
                         }
                     }
                 }
+            }
+            if vk == 0x52 && crate::carryprobe::on_r_key_event(pressed) {
+                return;
             }
             if crate::keymap::live() {
                 keymap_key(&mut e, vk as u32, pressed);

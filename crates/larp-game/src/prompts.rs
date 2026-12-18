@@ -463,13 +463,15 @@ fn mouse_key(param: u32) -> Option<u8> {
 /// "Unassigned"; since 09/12 (the 18 were used up: `INPUT_REGULAR_RADAR`'s
 /// C had none) 0x5E, 0xB8, 0xB9, 0xE0 and 0xFC (`VK_NONAME`) "Reserved" and
 /// 0xE9 "OEM specific" (`VK_OEM_RESET` of the Nokia/Ericsson keyboards, no
-/// PC layout sends it). Not 0x0A/0x0B (reserved too, but [`WHEEL_UP_KEY`]
+/// PC layout sends it), and 0xF6..=0xFB (legacy Attn..Zoom keys right before
+/// 0xFC `VK_NONAME`, unnamed in the title's key table and unused by PC layouts).
+/// Not 0x0A/0x0B (reserved too, but [`WHEEL_UP_KEY`]
 /// and [`WHEEL_DOWN_KEY`] here) nor 0x07 (reserved, kept out with the
 /// mouse's keys). The title's key table names none (larp-hle's test
 /// `aliases_are_no_real_key`). The one list: larp-hle's `keymap` takes it.
-pub const KEY_ALIAS_CODES: [u32; 32] = [
+pub const KEY_ALIAS_CODES: [u32; 38] = [
     0x97, 0x98, 0x99, 0x9A, 0x9B, 0x9C, 0x9D, 0x9E, 0x9F, 0x3A, 0x3B, 0x3C, 0x3D, 0x3E, 0x3F, 0x40, 0x0E, 0x0F, 0x5E, 0xB8,
-    0xB9, 0xE0, 0xFC, 0xE9, 0xEA, 0xEB, 0xEC, 0xED, 0xEE, 0xEF, 0xE3, 0xE4,
+    0xB9, 0xE0, 0xFC, 0xE9, 0xEA, 0xEB, 0xEC, 0xED, 0xEE, 0xEF, 0xE3, 0xE4, 0xF6, 0xF7, 0xF8, 0xF9, 0xFA, 0xFB,
 ];
 /// The key each alias stands for (0 = not given), by its place in [`KEY_ALIAS_CODES`].
 static KEY_ALIASES: [AtomicU32; KEY_ALIAS_CODES.len()] = [const { AtomicU32::new(0) }; KEY_ALIAS_CODES.len()];

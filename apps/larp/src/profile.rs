@@ -64,7 +64,9 @@ pub const DEFAULTS: &[(&str, &str)] = &[
     ("LARP_PROMPT_RING_ROUND", "0"),
     ("LARP_KEYBOARD_ART", "1"),
     ("LARP_LAST_INPUT", "1"),
+    ("LARP_CARRY_ON_R", "1"),
     // Probes and log-only switches: off.
+    ("LARP_CARRY_TRACE", "0"),
     ("LARP_PROMPT_PROBE", "0"),
     ("LARP_PROMPT_REFRESH_PROBE", "0"),
     ("LARP_PROMPT_TEXT_LOG", "0"),
@@ -83,7 +85,8 @@ pub const DEFAULTS: &[(&str, &str)] = &[];
 /// The probes and log-only switches of the integrated launcher: none of them
 /// may be on by default.
 #[cfg(test)]
-const PROBES: [&str; 12] = [
+const PROBES: [&str; 13] = [
+    "LARP_CARRY_TRACE",
     "LARP_PROMPT_PROBE",
     "LARP_PROMPT_REFRESH_PROBE",
     "LARP_PROMPT_TEXT_LOG",
