@@ -28,6 +28,7 @@ Not an official LarpCity build ([official here](https://github.com/larpcity/larp
 
 ### What works
 - Tested in game: native keyboard and mouse with nothing to set up, the RDR2-style key page (two boxes per action, the whole list, the wheel scrolls without moving the focus), the weapon wheel with the pointer, R/F/E while locked on or aiming at someone, switching character in a car (hold Alt, then Q), the mouse wheel for the scope, mouse look, the menu pointer, PC key prompts, 144 fps, mouse capture even with a drifting controller plugged in.
+- Carry/loot split (`43b37c5f`, `LARP_CARRY_ON_R=1`): tested in game on 2026-12-19 with no issues found (`play.log`: 6x `E -> R` carry icon swaps, 4/4 `KEY_R` press/release pairs, zero carry/mouselook/keymapscreen warnings); hold `R` carries bodies, tap/hold `E` prompts stay on `E` and ignore `R`.
 - Fixed, to be confirmed in game: mouse aim in the zombie arcade minigame (hold the left button), one WASD icon for hotwiring, Esc in the shower and with a notification, O to detach the boat, C to focus in a vehicle.
 - Performance is the same as the official v1.3.1-rc.3. The Graphics tab is off.
 
