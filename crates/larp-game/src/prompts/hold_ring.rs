@@ -21,6 +21,13 @@
 use std::collections::HashMap;
 use std::ops::Range;
 
+mod pivot;
+
+/// Recenter the animated child without changing the independently enabled hold ring.
+pub(super) fn patch_pivot_movie(movie: &[u8]) -> Result<Option<Vec<u8>>, &'static str> {
+    patch_movie_abc(movie, pivot::patch_abc)
+}
+
 const END: u16 = 0;
 const DO_ABC: u16 = 82;
 const LONG_TAG: u16 = 0x3F;
@@ -118,6 +125,17 @@ const ICON_RIGHT_MODIFIERS_HIGH: f64 = 0x1A5 as f64;
 /// Rewrites `movie` if it contains `rockstar.input_icons:InputIconV2` in a
 /// `DoABC` tag. Returns `Ok(None)` for unrelated movies.
 pub(crate) fn patch_movie(movie: &[u8]) -> Result<Option<Vec<u8>>, &'static str> {
+    patch_movie_style(movie, super::rdr2_pack::enabled())
+}
+
+fn patch_movie_style(movie: &[u8], rdr2: bool) -> Result<Option<Vec<u8>>, &'static str> {
+    patch_movie_abc(movie, |abc| patch_abc(abc, rdr2))
+}
+
+fn patch_movie_abc(
+    movie: &[u8],
+    patch: impl Fn(&[u8]) -> Result<Option<Vec<u8>>, &'static str>,
+) -> Result<Option<Vec<u8>>, &'static str> {
     if movie.len() < 12 || &movie[0..3] != b"GFX" {
         return Ok(None);
     }
@@ -141,7 +159,7 @@ pub(crate) fn patch_movie(movie: &[u8]) -> Result<Option<Vec<u8>>, &'static str>
         else {
             continue;
         };
-        if let Some(new_abc) = patch_abc(&body[name_end..])? {
+        if let Some(new_abc) = patch(&body[name_end..])? {
             let mut rebuilt = Vec::with_capacity(name_end + new_abc.len());
             rebuilt.extend_from_slice(&body[..name_end]);
             rebuilt.extend_from_slice(&new_abc);
@@ -874,6 +892,10 @@ struct Symbols {
     d_bg_alpha: u32,
     d_track_alpha: u32,
     d_white_hex: u32,
+    rdr2_wide_ids: Option<Vec<u32>>,
+    d_pack_bg: u32,
+    d_pack_border: u32,
+    d_progress_color: u32,
     d_255: u32,
     d_256: u32,
     d_65536: u32,
@@ -970,7 +992,7 @@ impl Asm {
     }
 }
 
-fn patch_abc(bytes: &[u8]) -> Result<Option<Vec<u8>>, &'static str> {
+fn patch_abc(bytes: &[u8], rdr2: bool) -> Result<Option<Vec<u8>>, &'static str> {
     let mut abc = Abc::parse(bytes).ok_or("cannot parse DoABC")?;
     let Some(cls_idx) = abc.instances.iter().position(|inst| {
         let Some((kind, ns, name)) = abc.multiname_parts(inst.name) else {
@@ -1064,16 +1086,23 @@ fn patch_abc(bytes: &[u8]) -> Result<Option<Vec<u8>>, &'static str> {
         d_one: abc.intern_double(1.0),
         d_two: abc.intern_double(2.0),
         d_half: abc.intern_double(0.5),
-        d_def_half: abc.intern_double(DEFAULT_HALF_EXTENT),
+        d_def_half: abc.intern_double(if rdr2 {28.0} else {DEFAULT_HALF_EXTENT}),
         d_pad: abc.intern_double(RING_PAD),
         d_stroke: abc.intern_double(RING_STROKE),
-        d_max_rad: abc.intern_double(RING_MAX_RADIUS),
+        d_max_rad: abc.intern_double(if rdr2 {8.0} else {RING_MAX_RADIUS}),
         d_rad_ratio: abc.intern_double(RING_RADIUS_RATIO),
         d_border: abc.intern_double(RING_BORDER),
         d_border_offset: abc.intern_double(RING_BORDER_OFFSET),
         d_bg_alpha: abc.intern_double(BG_ALPHA),
         d_track_alpha: abc.intern_double(TRACK_ALPHA),
         d_white_hex: abc.intern_double(0x00FF_FFFF as f64),
+        rdr2_wide_ids: rdr2.then(|| (0..=0xFF)
+            .filter(|&k| super::rdr2_pack::key_cell(k) == Some(92*20))
+            .filter_map(super::native_number)
+            .map(|id| abc.intern_double(f64::from(id))).collect()),
+        d_pack_bg: abc.intern_double(if rdr2 {0x444444 as f64} else {0.0}),
+        d_pack_border: abc.intern_double(if rdr2 {0x808080 as f64} else {0.0}),
+        d_progress_color: abc.intern_double(if rdr2 {0xbfbfbf as f64} else {0x00FF_FFFF as f64}),
         d_255: abc.intern_double(255.0),
         d_256: abc.intern_double(256.0),
         d_65536: abc.intern_double(65536.0),
@@ -1082,10 +1111,10 @@ fn patch_abc(bytes: &[u8]) -> Result<Option<Vec<u8>>, &'static str> {
         d_glow_pad: abc.intern_double(14.5),
         d_glow_min: abc.intern_double(GLOW_MIN_SCALE),
         d_glow_no_gutter: abc.intern_double(0.68),
-        d_wide_hw120: abc.intern_double(WIDE_HALF_W_120),
+        d_wide_hw120: abc.intern_double(if rdr2 {42.0} else {WIDE_HALF_W_120}),
         d_wide_hw80: abc.intern_double(WIDE_HALF_W_80),
         d_wide_hh: abc.intern_double(WIDE_HALF_H),
-        d_off120: abc.intern_double(WIDE_OFFSET_120),
+        d_off120: abc.intern_double(if rdr2 {14.0} else {WIDE_OFFSET_120}),
         d_off80: abc.intern_double(WIDE_OFFSET_80),
         d_icon_space: abc.intern_double(ICON_SPACE),
         d_icon_enter: abc.intern_double(ICON_ENTER),
@@ -1296,6 +1325,14 @@ fn build_on_ctor(s: &Symbols) -> Vec<u8> {
 
         a.patch_here(done);
     }
+    if s.rdr2_wide_ids.is_some() {
+        for (slot, color) in [(s.rg_bg_color,s.d_pack_bg),(s.rg_track_color,s.d_pack_border)] {
+            a.local(0);
+            a.push_double(color);
+            a.op(OP_CONVERT_U);
+            a.op_u30(OP_SETPROPERTY,slot);
+        }
+    }
     a.local(0);
     a.push_double(s.d_def_half);
     a.op_u30(OP_SETPROPERTY, s.rg_half_w);
@@ -1337,7 +1374,7 @@ fn build_on_init(s: &Symbols) -> Vec<u8> {
 
     // The 120 px cells: Space, Enter and Backspace.
     let mut to_120 = Vec::new();
-    for id in [s.d_icon_space, s.d_icon_enter, s.d_icon_backspace] {
+    for &id in s.rdr2_wide_ids.as_deref().unwrap_or(&[s.d_icon_space, s.d_icon_enter, s.d_icon_backspace]) {
         a.local(4);
         a.push_double(id);
         to_120.push(a.branch(OP_IFEQ));
@@ -1345,24 +1382,26 @@ fn build_on_init(s: &Symbols) -> Vec<u8> {
     // The 80 px cells: the modifiers (0x110..=0x114, 0x1A0..=0x1A5) and Tab,
     // Home, PrtSc, ScrLk.
     let mut to_80 = Vec::new();
-    for (low, high) in [
-        (s.d_icon_mod_low, s.d_icon_mod_high),
-        (s.d_icon_rmod_low, s.d_icon_rmod_high),
-    ] {
-        a.local(4);
-        a.push_double(low);
-        let above_low = a.branch(OP_IFGT);
-        let next = a.branch(OP_JUMP);
-        a.patch_here(above_low);
-        a.local(4);
-        a.push_double(high);
-        to_80.push(a.branch(OP_IFLE));
-        a.patch_here(next);
-    }
-    for id in [s.d_icon_tab, s.d_icon_home, s.d_icon_print_screen, s.d_icon_scroll_lock] {
-        a.local(4);
-        a.push_double(id);
-        to_80.push(a.branch(OP_IFEQ));
+    if s.rdr2_wide_ids.is_none() {
+        for (low, high) in [
+            (s.d_icon_mod_low, s.d_icon_mod_high),
+            (s.d_icon_rmod_low, s.d_icon_rmod_high),
+        ] {
+            a.local(4);
+            a.push_double(low);
+            let above_low = a.branch(OP_IFGT);
+            let next = a.branch(OP_JUMP);
+            a.patch_here(above_low);
+            a.local(4);
+            a.push_double(high);
+            to_80.push(a.branch(OP_IFLE));
+            a.patch_here(next);
+        }
+        for id in [s.d_icon_tab, s.d_icon_home, s.d_icon_print_screen, s.d_icon_scroll_lock] {
+            a.local(4);
+            a.push_double(id);
+            to_80.push(a.branch(OP_IFEQ));
+        }
     }
     let to_done = a.branch(OP_JUMP);
 
@@ -1710,7 +1749,7 @@ fn build_draw_gutter(s: &Symbols) -> Vec<u8> {
 
     a.local(3);
     a.push_double(s.d_stroke);
-    a.push_double(s.d_white_hex);
+    a.push_double(s.d_progress_color);
     a.op(OP_CONVERT_U);
     a.push_double(s.d_one);
     a.op(OP_PUSHFALSE);
@@ -2428,6 +2467,21 @@ pub(super) mod tests {
         let len = u32::try_from(movie.len()).unwrap();
         movie[4..8].copy_from_slice(&len.to_le_bytes());
         assert_eq!(patch_movie(&movie), Ok(None));
+    }
+
+    #[test]
+    fn pack_patches_same_generic_ring_for_keyboard_and_mouse() {
+        let orig = input_icon_v2_movie();
+        let stock=super::patch_movie_style(&orig,false).unwrap().unwrap();
+        let pack=super::patch_movie_style(&orig,true).unwrap().unwrap();
+        assert_ne!(stock,pack);
+        let contains_double=|bytes: &[u8], v:f64| bytes.windows(8).any(|x|x==v.to_le_bytes());
+        for tone in [0x444444,0x808080,0xbfbfbf] {
+            assert!(contains_double(&pack,f64::from(tone)));
+        }
+        assert_eq!(super::super::rdr2_pack::key_cell(0x20),Some(1840));
+        assert_eq!(super::super::rdr2_pack::key_cell(0x0d),Some(1280));
+        assert_eq!(super::super::rdr2_pack::key_cell(0x1000),Some(1280));
     }
 
     #[test]

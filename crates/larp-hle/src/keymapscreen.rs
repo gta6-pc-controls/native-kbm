@@ -157,6 +157,7 @@
 //! modules.
 
 mod promptgroup;
+mod shared_auto;
 
 use std::cell::{Cell, RefCell};
 use std::collections::HashMap;
@@ -2581,6 +2582,7 @@ unsafe extern "C" fn icon_draw_hook(
             let r = call(l);
             // SAFETY: the draw's own list and size table, alive for this call.
             widen_icon_sizes(l, j);
+            promptgroup::note_asset_draw(k, l, base(), [e, f, g, h, i]);
             r
         };
         let have = list != 0 && readable(list, ICON_LIST_SIZE);

@@ -320,6 +320,40 @@ fn rect_hold_ring_wanted(style: Style) -> bool {
     key_prompts && !force_round
 }
 
+/// The two rewrites are deliberately independent: the pivot can work with the
+/// native circular ring, and a refused pivot never discards a valid ring rewrite.
+pub(super) fn patch_animated_prompt(
+    original: &[u8],
+    tag: &str,
+    patch_ring: bool,
+    patch_pivot: bool,
+) -> (Option<Vec<u8>>, bool, bool) {
+    let ring = if patch_ring {
+        match super::hold_ring::patch_movie(original) {
+            Ok(ring) => ring,
+            Err(why) => {
+                tracing::warn!(why, tag, "prompts: hold-ring DoABC rewrite skipped");
+                None
+            }
+        }
+    } else {
+        None
+    };
+    let pivot = if patch_pivot {
+        match super::hold_ring::patch_pivot_movie(ring.as_deref().unwrap_or(original)) {
+            Ok(pivot) => pivot,
+            Err(why) => {
+                tracing::warn!(why, tag, "prompts: wide-keycap pivot DoABC rewrite skipped");
+                None
+            }
+        }
+    } else {
+        None
+    };
+    let (ring_applied, pivot_applied) = (ring.is_some(), pivot.is_some());
+    (pivot.or(ring), ring_applied, pivot_applied)
+}
+
 /// The redrawn copy of `original`, drawn once for each distinct original.
 /// `None` when it is neither the icon movie nor an `InputIconV2` UI movie, or
 /// cannot be drawn.
@@ -399,36 +433,39 @@ fn redrawn(original: Box<[u8]>, tag: &str) -> Option<(&'static [u8], bool)> {
             return Some((redrawn, false));
         }
         Err(Refusal::NotIconMovie) => {
-            if !rect_hold_ring_wanted(style) {
-                return None;
+            let (patched, ring, pivot) = patch_animated_prompt(
+                &original,
+                tag,
+                rect_hold_ring_wanted(style),
+                super::native_icons_wanted() && super::rdr2_pack::center_pivot_wanted(),
+            );
+            let patched = patched?.into_boxed_slice();
+            let mut kept = kept();
+            if let Some(found) = drawn_before(&kept) {
+                return Some(found);
             }
-            match super::hold_ring::patch_movie(&original) {
-                Ok(Some(patched)) => {
-                    let patched = patched.into_boxed_slice();
-                    let mut kept = kept();
-                    if let Some(found) = drawn_before(&kept) {
-                        return Some(found);
-                    }
-                    let redrawn: &'static [u8] = Box::leak(patched);
-                    kept.drawn.push(Drawn {
-                        original,
-                        redrawn,
-                        assign_on_handover: true,
-                    });
-                    drop(kept);
-                    tracing::info!(
-                        bytes = redrawn.len(),
-                        tag,
-                        "prompts: adaptive rounded-rectangle hold ring injected into InputIconV2 UI movie"
-                    );
-                    return Some((redrawn, true));
-                }
-                Ok(None) => return None,
-                Err(why) => {
-                    tracing::warn!(why, tag, "prompts: hold-ring DoABC rewrite skipped");
-                    return None;
-                }
+            let redrawn: &'static [u8] = Box::leak(patched);
+            kept.drawn.push(Drawn {
+                original,
+                redrawn,
+                assign_on_handover: true,
+            });
+            drop(kept);
+            if ring {
+                tracing::info!(
+                    bytes = redrawn.len(),
+                    tag,
+                    "prompts: adaptive rounded-rectangle hold ring injected into InputIconV2 UI movie"
+                );
             }
+            if pivot {
+                tracing::info!(
+                    bytes = redrawn.len(),
+                    tag,
+                    "prompts: wide-keycap pivot injected into InputIconV2 UI movie"
+                );
+            }
+            return Some((redrawn, true));
         }
         Err(Refusal::Unreadable) => Warning::Unreadable,
         Err(Refusal::NothingDrawn) => Warning::NothingDrawn,

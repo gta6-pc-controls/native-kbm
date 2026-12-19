@@ -8,6 +8,9 @@
 //! No cached widget address is ever walked: ownership is checked against
 //! the fresh children of the live layout callback, including when undoing.
 
+mod preview;
+mod shared_live;
+
 use std::cell::{Cell, RefCell};
 use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 
@@ -61,6 +64,8 @@ pub(super) unsafe fn validate(b: usize) {
                 .all(|&(table, off, target)| peek::<usize>(b + table + off) == Some(b + target))
     };
     READY.store(ready, Ordering::Release);
+    unsafe { shared_live::configure(b, ready) };
+    unsafe { preview::configure(b, ready) };
     if ready {
         tracing::info!("wide key caps V4: AUTO + native StackPanel text columns enabled");
     } else {
@@ -130,6 +135,7 @@ struct Row {
     id: Id,
     visible: bool,
     wide: bool,
+    icon_first: bool,
     key: f32,
     label: f32,
     gap: f32,
@@ -273,11 +279,14 @@ unsafe fn row_info(id: Id, b: usize) -> Option<Row> {
             return None;
         };
         let [first, last] = peek::<[usize; 2]>(list)?;
-        let (icon, label) = if id.side == RIGHT {
-            (last, first)
+        // Native child order, not the container's anchor, selects which
+        // object faces which side of the gutter.
+        let icon_first = if shared_live::enabled() {
+            peek::<usize>(first)? == b + UI_ICON_VTABLE
         } else {
-            (first, last)
+            id.side == LEFT
         };
+        let (icon, label) = if icon_first { (first, last) } else { (last, first) };
         if icon == 0
             || label == 0
             || peek::<usize>(icon)? != b + UI_ICON_VTABLE
@@ -296,6 +305,7 @@ unsafe fn row_info(id: Id, b: usize) -> Option<Row> {
             gap,
             margin,
             previous,
+            icon_first,
             ..Row::default()
         };
         if !visible(row)? || !visible(icon)? || !visible(label)? {
@@ -367,7 +377,7 @@ impl Group {
                 if peek::<usize>(p)? == b + PANEL {
                     // A transparent alternatives panel may contain
                     // several rows but cannot display two simultaneously.
-                    if side != LEFT
+                    if (!shared_live::enabled() && side != LEFT)
                         || peek::<u32>(p + 0x60)? != side
                         || peek::<u32>(p + 0x58)? != AUTO
                         || margins(p)?.abs() > EPS
@@ -494,7 +504,13 @@ unsafe fn apply(r: Row, target: f32, b: usize) -> bool {
 /// parent and child topology is read only while the current UI thread
 /// owns it. No new entry point is installed.
 pub(super) unsafe fn update(element: usize, vt: usize, flags: u32) {
-    if !READY.load(Ordering::Acquire) || flags == 0 || element == 0 || !super::wide_caps_active() {
+    // Passive display-lifetime evidence only; cannot submit, confirm, or restore margins.
+    if flags == 0 && shared_live::enabled() {
+        unsafe { shared_live::observe_denied_zero(element, vt) };
+    }
+    if !READY.load(Ordering::Acquire) || element == 0 || !super::wide_caps_active()
+        || (flags == 0 && (!shared_live::enabled() || !shared_live::accept_layout_callback(flags)))
+    {
         return;
     }
     let b = base();
@@ -511,12 +527,26 @@ pub(super) unsafe fn update(element: usize, vt: usize, flags: u32) {
         }
     }
     let _exit = Exit;
+    // A zero-flag callback is only a possible retry of the recorded HUD
+    // group. Do not use it to enter unrelated Control-page work.
+    if flags != 0 && unsafe { preview::visit(element, vt, b) } { return; }
 
     // SAFETY: the exact live classes and back-pointers are checked as
     // the group is traversed; no reads outside its immediate hierarchy.
-    let Some(group) = (unsafe { locate(element, vt, b) }) else {
+    let group = unsafe { locate(element, vt, b) };
+    if shared_live::enabled() {
+        // SAFETY: the native callback owns its current widget and ancestors.
+        if let Some(g) = group {
+            unsafe { shared_live::update(g, b, flags) };
+        } else if flags != 0 {
+            unsafe { shared_live::cleanup_current(element, vt, b) };
+        } else {
+            // Zero flags do not authorize general cleanup of stable groups.
+            unsafe { shared_live::cleanup_due_unlocated(element, vt, b) };
+        }
         return;
-    };
+    }
+    let Some(group) = group else { return; };
     // SAFETY: vertical StackPanel from the current element.
     let Some(g) = (unsafe { Group::collect(group, b) }) else {
         // Explicit rejection diagnostics for the known layouts. A name
@@ -827,4 +857,10 @@ mod tests {
             }
         }
     }
+}
+
+/// This existing native draw hook supplies the actual generated class only
+/// after the title has emitted a single child into its UIIcon instance.
+pub(super) unsafe fn note_asset_draw(k: usize, list: usize, b: usize, style: [u8; 5]) {
+    unsafe { shared_live::note_asset_draw(k, list, b, style) };
 }

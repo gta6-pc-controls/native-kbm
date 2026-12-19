@@ -49,8 +49,15 @@ pub(crate) struct NewIcon {
     pub(crate) number: u32,
     pub(crate) cap: Vec<Contour>,
     pub(crate) label: Vec<Contour>,
+    pub(crate) tones: Vec<([u8;4], Vec<Contour>)>,
     pub(crate) bounds: Option<[i32; 4]>,
+    /// This provenance comes only from prebaked wide keyboard art, never guesses
+    /// from a class number, the engine's layout box, or a mouse contour.
+    pub(super) center_wide_cap: bool,
 }
+
+const CAP_PIVOT_MEMBER: &str = "_pcCapPivotX";
+
 
 /// A rectangle `[x0, y0, x1, y1]` (twips) as one closed clockwise contour.
 #[cfg(test)]
@@ -158,7 +165,22 @@ fn number_of(name: &[u8]) -> Option<u32> {
 
 /// `movie` with `icons` added (those whose class the movie has already are
 /// left out), and the numbers added. `Err` says why nothing was added.
-pub(crate) fn add_icons(movie: &[u8], icons: &[NewIcon]) -> Result<(Vec<u8>, Vec<u32>), &'static str> {
+#[cfg(test)]
+fn add_icons(
+    movie: &[u8], icons: &[NewIcon], center_wide_caps: bool,
+) -> Result<(Vec<u8>, Vec<u32>), &'static str> {
+    add_icons_with_ink(movie, icons, center_wide_caps, false)
+        .map(|(movie, icons)| (movie, icons.into_iter().map(|item| item.number).collect()))
+}
+
+pub(crate) struct AddedInk {
+    pub number: u32,
+    pub rect: Option<[f64; 4]>,
+}
+
+pub(crate) fn add_icons_with_ink(
+    movie: &[u8], icons: &[NewIcon], center_wide_caps: bool, measure_ink: bool,
+) -> Result<(Vec<u8>, Vec<AddedInk>), &'static str> {
     let field_bits = usize::from(movie.get(8).ok_or("no movie header")? >> 3);
     let first = 8 + (5 + 4 * field_bits).div_ceil(8) + 4;
     if movie.len() < first || !gfx::names_movie(movie.first_chunk().ok_or("no movie header")?, movie.len()) {
@@ -206,6 +228,7 @@ pub(crate) fn add_icons(movie: &[u8], icons: &[NewIcon]) -> Result<(Vec<u8>, Vec
         return Err("icon 30's sprite places its shapes some other way");
     }
     let matrix = &placed[5..];
+    let paint_matrix = paint::placement(matrix);
 
     let mut next_id = tags
         .iter()
@@ -223,12 +246,12 @@ pub(crate) fn add_icons(movie: &[u8], icons: &[NewIcon]) -> Result<(Vec<u8>, Vec
 
     let mut defined = Vec::new();
     let mut entries: Vec<(u16, String)> = Vec::new();
-    let mut new_classes: Vec<String> = Vec::new();
-    let mut added = Vec::new();
+    let mut new_classes = Vec::new();
+    let mut added: Vec<AddedInk> = Vec::new();
     for icon in icons {
         let class = format!("{class_prefix}{}", icon.number);
         let full = format!("{package}.{class}");
-        if classes.iter().any(|(_, name)| *name == full.as_bytes()) || added.contains(&icon.number) {
+        if classes.iter().any(|(_, name)| *name == full.as_bytes()) || added.iter().any(|item| item.number == icon.number) {
             continue;
         }
         let (cap_id, label_id, sprite_id) = (take_id()?, take_id()?, take_id()?);
@@ -242,8 +265,15 @@ pub(crate) fn add_icons(movie: &[u8], icons: &[NewIcon]) -> Result<(Vec<u8>, Vec
             return Err("a label does not fit a shape");
         };
         let mut placements = Vec::new();
-        let layers = [(1u16, cap_id), (2u16, label_id)];
-        for (depth, id) in layers {
+        let mut layer_ids = vec![cap_id];
+        for (color, contours) in &icon.tones {
+            let id = take_id()?;
+            let shape = gfx::shape(id,*color,contours).ok_or("a tone does not fit a shape")?;
+            put_tag(&mut defined,32,shape.bytes()).ok_or("a tone is too long")?;
+            layer_ids.push(id);
+        }
+        layer_ids.push(label_id);
+        for (depth, id) in (1u16..).zip(layer_ids) {
             let mut place = vec![PLACES_WITH_MATRIX];
             place.extend(depth.to_le_bytes());
             place.extend(id.to_le_bytes());
@@ -258,8 +288,16 @@ pub(crate) fn add_icons(movie: &[u8], icons: &[NewIcon]) -> Result<(Vec<u8>, Vec
         put_tag(&mut defined, 32, label.bytes()).ok_or("a shape is too long")?;
         put_tag(&mut defined, DEFINE_SPRITE, &sprite_body).ok_or("a sprite is too long")?;
         entries.push((sprite_id, full));
-        new_classes.push(class);
-        added.push(icon.number);
+        // Metadata travels with this class, not a global table keyed by button
+        // number: the UI movie may load before its atlas, or use native fallbacks.
+        let pivot_x = if center_wide_caps {
+            paint_matrix.and_then(|m| paint::cap_pivot_x(icon, m))
+        } else {
+            None
+        };
+        new_classes.push(abc::NewClass { name: class, pivot_x });
+        let rect = if measure_ink { paint_matrix.and_then(|m| paint::ink_rect(icon, m)) } else { None };
+        added.push(AddedInk { number: icon.number, rect });
     }
     if added.is_empty() {
         return Err("no icon to add");
@@ -405,6 +443,8 @@ pub(crate) mod abc {
         interfaces: Range<usize>,
         init: u32,
         traits: u32,
+        #[cfg(test)]
+        traits_raw: Range<usize>,
     }
 
     struct Body {
@@ -420,8 +460,10 @@ pub(crate) mod abc {
 
     /// The parts of a block this module copies or grows.
     struct Block {
-        /// Integers, unsigned integers and doubles, kept as they are.
+        /// Preserve existing numbers and the old indices of any appended pool.
         numbers: Range<usize>,
+        double_count_start: usize,
+        doubles: Range<usize>,
         strings: Vec<Range<usize>>,
         strings_raw: Range<usize>,
         namespaces: Vec<(u8, u32)>,
@@ -452,8 +494,11 @@ pub(crate) mod abc {
         for _ in 0..r.pool_count()? {
             r.u30()?;
         }
-        let doubles = r.pool_count()?;
-        r.skip(8 * doubles as usize)?;
+        let double_count_start = r.at;
+        let count = r.pool_count()?;
+        let double_start = r.at;
+        r.skip(8 * count as usize)?;
+        let doubles = double_start..r.at;
         let numbers = numbers_start..r.at;
 
         let count = r.pool_count()?;
@@ -565,6 +610,8 @@ pub(crate) mod abc {
             }
             let interfaces = from..r.at;
             let init = r.u30()?;
+            #[cfg(test)]
+            let traits_start = r.at;
             let (traits, _) = traits(&mut r)?;
             instances.push(Instance {
                 name,
@@ -574,6 +621,8 @@ pub(crate) mod abc {
                 interfaces,
                 init,
                 traits,
+                #[cfg(test)]
+                traits_raw: traits_start..r.at,
             });
         }
         let instances_raw = start..r.at;
@@ -628,6 +677,8 @@ pub(crate) mod abc {
         let bodies_raw = start..r.at;
         (r.at == bytes.len()).then_some(Block {
             numbers,
+            double_count_start,
+            doubles,
             strings,
             strings_raw,
             namespaces,
@@ -696,9 +747,15 @@ pub(crate) mod abc {
         u32::try_from(count + added + 1).ok()
     }
 
-    /// `bytes` (an ABC block) with a class named `names[i]` in `package` for
+    pub(super) struct NewClass {
+        pub(super) name: String,
+        /// The actual cap center in coordinates local to the generated child, converted to design units.
+        pub(super) pivot_x: Option<f64>,
+    }
+
+    /// `bytes` (an ABC block) with a class named `names[i].name` in `package` for
     /// each name, copied from the class `template` of `package`.
-    pub(crate) fn add_classes(bytes: &[u8], package: &str, template: &str, names: &[String]) -> Result<Vec<u8>, &'static str> {
+    pub(super) fn add_classes(bytes: &[u8], package: &str, template: &str, names: &[NewClass]) -> Result<Vec<u8>, &'static str> {
         let block = read(bytes).ok_or("the code block cannot be read")?;
         let text = |index: u32| -> Option<&[u8]> {
             let range = block.strings.get(usize::try_from(index).ok()?.checked_sub(1)?)?;
@@ -772,6 +829,10 @@ pub(crate) mod abc {
         let strings_each = if own_protected { 2 } else { 1 };
         let to_u32 = |value: usize| u32::try_from(value).map_err(|_| "the code is too large");
 
+        let pivot_name = names.iter().any(|entry| entry.pivot_x.is_some())
+            .then(|| to_u32(first_multiname + names.len()))
+            .transpose()?;
+        let mut new_doubles = Vec::new();
         let mut new_strings: Vec<String> = Vec::new();
         let mut new_namespaces: Vec<(u8, u32)> = Vec::new();
         let mut new_multinames: Vec<u32> = Vec::new();
@@ -780,7 +841,8 @@ pub(crate) mod abc {
         let mut new_classes = Vec::new();
         let mut new_scripts = Vec::new();
         let mut new_bodies = Vec::new();
-        for (i, name) in names.iter().enumerate() {
+        for (i, entry) in names.iter().enumerate() {
+            let name = &entry.name;
             let name_string = to_u32(first_string + i * strings_each)?;
             new_strings.push(name.clone());
             let protected_ns = match protected {
@@ -809,7 +871,19 @@ pub(crate) mod abc {
             }
             new_instances.extend(&bytes[instance.interfaces.clone()]);
             put_u30(&mut new_instances, method);
-            put_u30(&mut new_instances, 0);
+            if let (Some(trait_name), Some(value)) = (pivot_name, entry.pivot_x) {
+                let double_index = to_u32(block.doubles.len() / 8 + new_doubles.len() + 1)?;
+                new_doubles.push(value);
+                put_u30(&mut new_instances, 1);
+                put_u30(&mut new_instances, trait_name);
+                new_instances.push(0x06); // Trait_Const, public instance metadata
+                put_u30(&mut new_instances, 0); // slot assigned by the VM
+                put_u30(&mut new_instances, 0); // any type, a numeric default
+                put_u30(&mut new_instances, double_index);
+                new_instances.push(0x06); // CONSTANT_Double
+            } else {
+                put_u30(&mut new_instances, 0);
+            }
 
             put_u30(&mut new_classes, method + 1);
             put_u30(&mut new_classes, 0);
@@ -839,9 +913,28 @@ pub(crate) mod abc {
             }
         }
 
+        let pivot_member = if pivot_name.is_some() {
+            let string = to_u32(first_string + new_strings.len())?;
+            new_strings.push(super::CAP_PIVOT_MEMBER.to_owned());
+            let ns = to_u32(first_namespace + new_namespaces.len())?;
+            new_namespaces.push((0x16, 0)); // public PackageNamespace with the empty URI
+            Some((ns, string))
+        } else {
+            None
+        };
+
         let mut out = Vec::with_capacity(bytes.len() + 64 * names.len());
         out.extend(&bytes[..4]);
-        out.extend(&bytes[block.numbers.clone()]);
+        if new_doubles.is_empty() {
+            out.extend(&bytes[block.numbers.clone()]);
+        } else {
+            out.extend(&bytes[block.numbers.start..block.double_count_start]);
+            put_u30(&mut out, grown(block.doubles.len() / 8, new_doubles.len()).ok_or("too many doubles")?);
+            out.extend(&bytes[block.doubles.clone()]);
+            for value in new_doubles {
+                out.extend(value.to_le_bytes());
+            }
+        }
         put_u30(&mut out, grown(strings, new_strings.len()).ok_or("too many strings")?);
         out.extend(&bytes[block.strings_raw.clone()]);
         for string in &new_strings {
@@ -855,12 +948,18 @@ pub(crate) mod abc {
             put_u30(&mut out, name);
         }
         out.extend(&bytes[block.namespace_sets_raw.clone()]);
-        put_u30(&mut out, grown(multinames, new_multinames.len()).ok_or("too many names")?);
+        let added_names = new_multinames.len() + usize::from(pivot_member.is_some());
+        put_u30(&mut out, grown(multinames, added_names).ok_or("too many names")?);
         out.extend(&bytes[block.multinames_raw.clone()]);
         for &name in &new_multinames {
             out.push(0x07);
             put_u30(&mut out, name_ns);
             put_u30(&mut out, name);
+        }
+        if let Some((ns, string)) = pivot_member {
+            out.push(0x07);
+            put_u30(&mut out, ns);
+            put_u30(&mut out, string);
         }
         put_u30(&mut out, to_u32(methods + 3 * names.len())?);
         out.extend(&bytes[block.methods_raw.clone()]);
@@ -898,6 +997,34 @@ pub(crate) mod abc {
                 Some(format!("{}.{}", text(ns_name)?, text(name)?))
             })
             .collect()
+    }
+
+    /// Decode and validate the actual emitted public read-only instance trait.
+    #[cfg(test)]
+    pub(crate) fn class_cap_pivots(bytes: &[u8]) -> Option<Vec<(String, Option<f64>)>> {
+        let block = read(bytes)?;
+        let text = |i: u32| bytes.get(block.strings.get(i.checked_sub(1)? as usize)?.clone());
+        class_names(bytes)?.into_iter().zip(block.instances).map(|(name, class)| {
+            let mut r = Reader { bytes: bytes.get(class.traits_raw)?, at: 0 };
+            if r.u30()? == 0 {
+                return Some((name, None));
+            }
+            let trait_name = r.u30()?;
+            let (kind, ns, local) = *block.multinames.get(trait_name.checked_sub(1)? as usize)?;
+            let (ns_kind, uri) = *block.namespaces.get(ns.checked_sub(1)? as usize)?;
+            if kind != 0x07 || ns_kind != 0x16 || uri != 0
+                || text(local)? != super::CAP_PIVOT_MEMBER.as_bytes()
+                || r.u8()? != 0x06 || r.u30()? != 0 || r.u30()? != 0 {
+                return None;
+            }
+            let double_index = r.u30()?.checked_sub(1)? as usize;
+            let at = double_index.checked_mul(8)?;
+            if r.u8()? != 0x06 || r.at != r.bytes.len() {
+                return None;
+            }
+            let local = bytes.get(block.doubles.clone())?.get(at..at.checked_add(8)?)?;
+            Some((name, Some(f64::from_le_bytes(local.try_into().ok()?))))
+        }).collect()
     }
 
     /// A block like the icon movie's: a base class, then `Main_Button_30` in
@@ -966,11 +1093,15 @@ mod tests {
     /// A movie of one icon (shapes 1 and 2, sprite 3) exported and classed
     /// as the title's are, named `class`, with the fixture's code.
     fn movie(class: &str) -> Vec<u8> {
+        movie_with_placement(class, &[0])
+    }
+
+    fn movie_with_placement(class: &str, matrix: &[u8]) -> Vec<u8> {
         let mut bytes = b"GFX\x0b\0\0\0\0\0\0\x1e\x01\0".to_vec();
         for id in [1u16, 2] {
             bytes.extend(tag(DEFINE_SHAPE_3, &[id.to_le_bytes(), [0xAB, 0xCD]].concat()));
         }
-        let place = |depth: u8, id: u8| tag(26, &[0x06, depth, 0, id, 0, 0x00]);
+        let place = |depth: u8, id: u8| tag(26, &[&[0x06, depth, 0, id, 0][..], matrix].concat());
         let mut sprite = vec![3, 0, 0, 0];
         sprite.extend(place(1, 1));
         sprite.extend(place(2, 2));
@@ -1009,9 +1140,9 @@ mod tests {
 
     #[test]
     fn each_icon_gets_a_sprite_an_export_a_class_entry_and_a_class() {
-        let icons = [0x11B, 0x200].map(|number| NewIcon { number, cap: square(), label: square(), bounds: None });
+        let icons = [0x11B, 0x200].map(|number| NewIcon { number, cap: square(), label: square(), tones: Vec::new(), bounds: None, center_wide_cap: false });
 
-        let (out, added) = add_icons(&movie(BUTTON_30), &icons).unwrap();
+        let (out, added) = add_icons(&movie(BUTTON_30), &icons, false).unwrap();
 
         assert_eq!(added, [0x11B, 0x200]);
         let parsed = Movie::parse(&out).unwrap();
@@ -1032,13 +1163,63 @@ mod tests {
         let names = abc::class_names(&code(&out)).unwrap();
         assert_eq!(names, ["mx.core.SpriteAsset", BUTTON_30, new[0], new[1]]);
         // Adding them again adds nothing.
-        assert_eq!(add_icons(&out, &icons).err(), Some("no icon to add"));
+        assert_eq!(add_icons(&out, &icons, false).err(), Some("no icon to add"));
+    }
+
+    #[test]
+    fn only_emitted_wide_keyboard_classes_carry_cap_center_in_child_units() {
+        use super::super::{rdr2_pack, ring_variant};
+        let space = rdr2_pack::key(0x120, 0x20).unwrap();
+        let carousel = ring_variant(space.number, false, || Some(square())).unwrap();
+        let icons = [
+            space,
+            rdr2_pack::key(0x108, 0x08).unwrap(),
+            rdr2_pack::key(0x10D, 0x0D).unwrap(),
+            rdr2_pack::key(0x208, 0x1008).unwrap(), // intentionally off-center mouse contour
+            rdr2_pack::combo(0x311, &[0x1008, 0x1009]).unwrap(),
+            carousel,
+        ];
+        // Translation +40 twips X, -20 twips Y: the emitted child center is 48, not 46.
+        let original = movie_with_placement(BUTTON_30, &[0x10, 0x51, 0xD8]);
+        let (base, base_numbers) = super::add_icons(&original, &icons, false).unwrap();
+        let (trial, trial_numbers) = super::add_icons(&original, &icons, true).unwrap();
+        assert_eq!(base_numbers, trial_numbers);
+        let non_code_tags = |m: &[u8]| {
+            tags(m, 13..m.len()).unwrap().into_iter().filter(|t| t.code != DO_ABC)
+                .map(|t| (t.code, m[t.body].to_vec())).collect::<Vec<_>>()
+        };
+        assert_eq!(non_code_tags(&base), non_code_tags(&trial));
+        assert!(abc::class_cap_pivots(&code(&base)).unwrap().iter().all(|(_, x)| x.is_none()));
+        let pivots = abc::class_cap_pivots(&code(&trial)).unwrap();
+        assert_eq!(pivots.len(), 2 + icons.len());
+        let expected = [
+            ("platform_xbsx.input_icons.Main_Button_288", Some(48.0)),
+            ("platform_xbsx.input_icons.Main_Button_264", Some(48.0)),
+        ];
+        assert_eq!(
+            pivots.iter().filter_map(|(name, x)| x.map(|x| (name.as_str(), Some(x)))).collect::<Vec<_>>(),
+            expected
+        );
+        assert_eq!(super::add_icons(&trial, &icons, true).err(), Some("no icon to add"));
+    }
+
+    #[test]
+    fn unsupported_template_placement_emits_no_pivot_metadata() {
+        let icons = [super::super::rdr2_pack::key(0x120, 0x20).unwrap()];
+        // Nonzero skew is deliberately not accepted by the same verified-coordinate parser.
+        let matrix = [0x44, 0x80];
+        assert!(super::paint::placement(&matrix).is_none());
+        let (trial, added) = super::add_icons(
+            &movie_with_placement(BUTTON_30, &matrix), &icons, true
+        ).unwrap();
+        assert_eq!(added.len(), 1);
+        assert!(abc::class_cap_pivots(&code(&trial)).unwrap().iter().all(|(_, x)| x.is_none()));
     }
 
     #[test]
     fn a_new_class_script_makes_and_sets_its_own_class() {
-        let icons = [NewIcon { number: 0x141, cap: square(), label: square(), bounds: None }];
-        let (out, _) = add_icons(&movie(BUTTON_30), &icons).unwrap();
+        let icons = [NewIcon { number: 0x141, cap: square(), label: square(), tones: Vec::new(), bounds: None, center_wide_cap: false }];
+        let (out, _) = add_icons(&movie(BUTTON_30), &icons, false).unwrap();
         let code = code(&out);
         // The last body: newclass 2 (the new class), initproperty of the new name (4).
         let script = [0xD0, 0x30, 0x5D, 4, 0x60, 1, 0x30, 0x60, 1, 0x58, 2, 0x1D, 0x68, 4, 0x47];
@@ -1047,10 +1228,10 @@ mod tests {
 
     #[test]
     fn a_movie_without_icon_30_gets_nothing() {
-        let icons = [NewIcon { number: 0x11B, cap: square(), label: square(), bounds: None }];
+        let icons = [NewIcon { number: 0x11B, cap: square(), label: square(), tones: Vec::new(), bounds: None, center_wide_cap: false }];
         let other = movie("platform_xbsx.input_icons.Main_Button_31");
-        assert_eq!(add_icons(&other, &icons).err(), Some("the movie has no class for icon 30"));
-        assert!(add_icons(b"GFX", &icons).is_err());
+        assert_eq!(add_icons(&other, &icons, false).err(), Some("the movie has no class for icon 30"));
+        assert!(add_icons(b"GFX", &icons, false).is_err());
     }
 
     #[test]
@@ -1059,9 +1240,11 @@ mod tests {
             number: 0x120,
             cap: vec![rectangle([80, 80, 2320, 1200])],
             label: square(),
+            tones: Vec::new(),
             bounds: Some([0, 0, 2720, 1280]),
+            center_wide_cap: false,
         }];
-        let (out, added) = add_icons(&movie(BUTTON_30), &icons).unwrap();
+        let (out, added) = add_icons(&movie(BUTTON_30), &icons, false).unwrap();
         assert_eq!(added, [0x120]);
         let parsed = Movie::parse(&out).unwrap();
         let sprites = parsed.sprites().unwrap();
@@ -1082,3 +1265,5 @@ mod tests {
         assert_eq!(parsed.shape_counts().len(), 4);
     }
 }
+
+mod paint;
