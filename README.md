@@ -1,38 +1,33 @@
-# LarpCity (`larp`)
+# native-kbm
 
-[![CI](https://github.com/larpcity/larp/actions/workflows/ci.yml/badge.svg)](https://github.com/larpcity/larp/actions/workflows/ci.yml)
-[![Latest Release](https://img.shields.io/github/v/release/larpcity/larp?label=latest%20stable)](https://github.com/larpcity/larp/releases/latest)
-[![License: GPL-3.0-or-later](https://img.shields.io/badge/license-GPL--3.0--or--later-blue.svg)](LICENSE)
+Native keyboard and mouse for LarpCity (`larp`), the way RDR2 PC does it: keys go into the game's own control system, with no virtual pad.
 
-**English** · [Português](README.pt-BR.md)
+This is Tang's ([Tang000010](https://github.com/Tang000010)) continuation of the native keyboard/mouse layer by Nicolas Ferreira ([nicolasferreiraxn](https://github.com/nicolasferreiraxn)). It is based on LarpCity v1.3.1-rc.3 and is being updated toward current upstream `main` before submission. It is not an official LarpCity build. Game build: 1.0.2.1.
 
-## LarpCity v1.3.1-rc.3 with native keyboard and mouse
+## What it does
 
-Not an official LarpCity build ([official here](https://github.com/larpcity/larp/releases)). Keyboard and mouse go into the game's own control system, the way RDR2 PC does it, with no virtual pad. Game build: 1.0.2.1.
+- RDR2-style in-game key page: Pause -> **Settings -> Controls -> "Mouse and keyboard"**. Each action has two key boxes (key 1 | key 2); hover or Left/Right picks a box, Enter/click changes it, Delete/right click clears it, Backspace restores the default. The mouse wheel scrolls the list.
+- Weapon wheel (hold Tab) with an on-screen pointer: hover an item to pick it, click an item on the items page to use it, R changes the page, E/Q the item in a slot, G/H the medicine. With the pointer on no item, releasing Tab keeps your weapon.
+- PC key prompts that follow your actual bindings, including keyboard prompt alignment, wide keycap animation centering, and square white frames on mouse-button keycaps (LMB/RMB/MMB/MB4/MB5).
+- Keymap tables with alias codes and `@shown` prompt routing, so prompts show the key that is actually bound in context.
+- Carry/loot split: hold `R` carries bodies, while tap/hold `E` prompts stay on `E` and ignore `R`. Tested in game on 2026-12-19 with no issues found.
+- `INPUT_GAME_MENU_CANCEL` prefers Backspace over Esc.
+- People (no weapon in hand): right click locks on (set **Accessibility -> "Interact" = Press** for a single click); then R = friendly, F = hostile, E = rob.
 
-**Made with help from Tang** ([Tang000010](https://github.com/Tang000010), han987980@gmail.com): he reviewed our key code, found real bugs, and gave us the input context tree that the Esc rule and the conflict check use. Thank you, Tang!
+## Use
 
-### Install
-1. Install the [official LarpCity v1.3.1-rc.3](https://github.com/larpcity/larp/releases/tag/v1.3.1-rc.3) (FULL) as its README says.
-2. Rename the official `Larp\bin\larp.exe` to `larp-official.exe` (to go back).
-3. Download the zip from [Releases](https://github.com/nicolasferreiraxn/larp/releases) and extract it into the folder that **contains** `Larp`.
-4. Start `series-x.cmd` / `series-s.cmd` as usual. No `.bat` needed.
-
-### Use
 - Click inside the game to capture the mouse (Alt+Tab lets it go).
-- Change keys: Pause → **Settings → Controls → "Mouse and keyboard"**. Each action has two key boxes (key 1 | key 2), as on RDR2 PC: hover or ←/→ picks a box, Enter/click changes it, Delete/right click clears it, Backspace restores the default. The mouse wheel scrolls the list.
-- Weapon wheel (hold Tab): a pointer on screen; hover an item to pick it, click an item on the items page to use it, R changes the page, E/Q the item in a slot, G/H the medicine. With the pointer on no item, releasing Tab keeps your weapon.
-- People (no weapon in hand): right click locks on (set **Accessibility → "Interact" = Press** for a single click); then R = friendly, F = hostile, E = rob.
 - **144 fps:** copy `nossa.example.ini` to `nossa.ini` and uncomment `LARP_FRAME_RATE = 144`.
-- Problem? Run `Larp\bin\larp.exe zip-logs` and open an issue here with the zip.
 
-### What works
-- Tested in game: native keyboard and mouse with nothing to set up, the RDR2-style key page (two boxes per action, the whole list, the wheel scrolls without moving the focus), the weapon wheel with the pointer, R/F/E while locked on or aiming at someone, switching character in a car (hold Alt, then Q), the mouse wheel for the scope, mouse look, the menu pointer, PC key prompts, 144 fps, mouse capture even with a drifting controller plugged in.
-- Carry/loot split (`43b37c5f`, `LARP_CARRY_ON_R=1`): tested in game on 2026-12-19 with no issues found (`play.log`: 6x `E -> R` carry icon swaps, 4/4 `KEY_R` press/release pairs, zero carry/mouselook/keymapscreen warnings); hold `R` carries bodies, tap/hold `E` prompts stay on `E` and ignore `R`.
+## Status
+
+- Tested in game: native keyboard and mouse with nothing to set up, the RDR2-style key page, the weapon wheel with the pointer, R/F/E while locked on or aiming at someone, switching character in a car (hold Alt, then Q), the mouse wheel for the scope, mouse look, the menu pointer, PC key prompts, 144 fps, and the carry/loot split.
 - Fixed, to be confirmed in game: mouse aim in the zombie arcade minigame (hold the left button), one WASD icon for hotwiring, Esc in the shower and with a notification, O to detach the boat, C to focus in a vehicle.
 - Performance is the same as the official v1.3.1-rc.3. The Graphics tab is off.
 
 No game files: the key page's row and the texts in other languages are read from your own game at run time. GPL-3.0-or-later, like upstream.
+
+Contact: han987980@gmail.com
 
 ---
 
